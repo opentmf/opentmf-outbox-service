@@ -45,6 +45,7 @@ final class HttpReceiver implements AutoCloseable {
 
   private final HttpServer server;
   private final Map<String, Function<Integer, Answer>> answers = new ConcurrentHashMap<>();
+  private final Map<String, Function<Integer, Answer>> suffixAnswers = new ConcurrentHashMap<>();
   private final Map<String, AtomicInteger> hits = new ConcurrentHashMap<>();
   final List<Request> requests = new CopyOnWriteArrayList<>();
 
@@ -75,6 +76,31 @@ final class HttpReceiver implements AutoCloseable {
     answers.put(path, answer);
   }
 
+  /**
+   * Request n (1-based) to any path ending with {@code suffix} that has no answer of its own gets
+   * {@code answer.apply(n)} - n counted per path.
+   */
+  void answerEndingWith(String suffix, Function<Integer, Answer> answer) {
+    suffixAnswers.put(suffix, answer);
+  }
+
+  /** The requests to paths ending with {@code suffix}. */
+  long hitsEndingWith(String suffix) {
+    return requests.stream().filter(r -> r.path().endsWith(suffix)).count();
+  }
+
+  private Function<Integer, Answer> answerFor(String path) {
+    Function<Integer, Answer> exact = answers.get(path);
+    if (exact != null) {
+      return exact;
+    }
+    return suffixAnswers.entrySet().stream()
+        .filter(e -> path.endsWith(e.getKey()))
+        .map(Map.Entry::getValue)
+        .findFirst()
+        .orElse(i -> Answer.ok());
+  }
+
   int hits(String path) {
     return hits.getOrDefault(path, new AtomicInteger()).get();
   }
@@ -85,7 +111,7 @@ final class HttpReceiver implements AutoCloseable {
     exchange.getRequestBody().readAllBytes();
     requests.add(new Request(path, Map.copyOf(exchange.getRequestHeaders()), start));
     int n = hits.computeIfAbsent(path, p -> new AtomicInteger()).incrementAndGet();
-    Answer answer = answers.getOrDefault(path, i -> Answer.ok()).apply(n);
+    Answer answer = answerFor(path).apply(n);
     String key = exchange.getRequestHeaders().getFirst(OutboxHeaders.IDEMPOTENCY_KEY);
     if (key != null) {
       Receiver.started(Receiver.rowIdOf(key));
