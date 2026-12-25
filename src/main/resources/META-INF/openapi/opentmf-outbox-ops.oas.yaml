@@ -70,10 +70,15 @@
 # `destination`, `clientProfile`, `reference`). Up to 1.10.0 only the descriptions named them -
 # and `/parked`'s not even that. The toolkit's operator forms (`createdOn.gte=`, `.lt=`, the
 # null-filters) stay in the descriptions: they are filter keys, not parameters of their own.
+#
+# THE ROW CARRIES ITS PRIORITY CLASS (1.13.0): `OutboxRow` has one more property, `priority`,
+# optional and nullable - the class the row was appended with, null for a row without one. A
+# consumer that pastes this fragment pastes it again at 1.13.0; one that does not serves a
+# property its own contract does not declare.
 openapi: 3.1.0
 info:
   title: opentmf-outbox-service /ops/outbox fragment
-  version: 1.12.0
+  version: 1.13.0
   description: >-
     Paste-in contract for the outbox ops surface served by opentmf-outbox-service.
     Not a standalone API document — a fragment the consumer's OAS absorbs. The library's
@@ -674,6 +679,14 @@ components:
           description: >-
             The stored payload, on the single-row inspect only; null with
             `opentmf.outbox.ops.sensitive-in-views=false` (1.12.0).
+        priority:
+          type: [string, 'null']
+          enum: [HIGH, NORMAL, LOW, null]
+          description: >-
+            The row's priority class as it was given at append (1.13.0). Null for a row appended
+            without one - every row of a version before 1.13.0 - which the relay treats as
+            NORMAL. The relay reads the class only with `opentmf.outbox.priority.enabled=true`,
+            and only on the CONCURRENT lane.
 
     OutboxRowPayload:
       type: object

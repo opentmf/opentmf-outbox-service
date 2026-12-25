@@ -6,11 +6,13 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import io.micrometer.core.instrument.Timer;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.time.Duration;
 import java.time.Instant;
@@ -21,7 +23,10 @@ import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.opentmf.outbox.OutboxPriority;
 import org.opentmf.outbox.OutboxPublisher.Lane;
+import org.opentmf.outbox.internal.OutboxEventRepository.ClassCounts;
+import org.opentmf.outbox.internal.OutboxEventRepository.ClassSince;
 import org.opentmf.outbox.internal.OutboxEventRepository.LaneCounts;
 import org.opentmf.outbox.internal.OutboxEventRepository.LaneSince;
 import org.springframework.boot.test.system.CapturedOutput;
@@ -351,5 +356,180 @@ class OutboxMetricsTests {
     assertThat(registry.get(OutboxMetrics.RELAY_RUNNING).gauge().value()).isEqualTo(1d);
     assertThat(registry.get(OutboxMetrics.RELAY_RUNNING).gauge().value()).isZero();
     verify(relay, atLeastOnce()).isRunning();
+  }
+
+  // ------------------------------------------------------ the meters by priority class (1.13.0)
+
+  private static ClassCounts classCounts(long high, long normal, long low) {
+    return new ClassCounts() {
+      @Override
+      public long getHigh() {
+        return high;
+      }
+
+      @Override
+      public long getNormal() {
+        return normal;
+      }
+
+      @Override
+      public long getLow() {
+        return low;
+      }
+    };
+  }
+
+  private static ClassSince classSince(Instant high, Instant normal, Instant low) {
+    return new ClassSince() {
+      @Override
+      public Instant getHigh() {
+        return high;
+      }
+
+      @Override
+      public Instant getNormal() {
+        return normal;
+      }
+
+      @Override
+      public Instant getLow() {
+        return low;
+      }
+    };
+  }
+
+  private void noRowOfAnyClass() {
+    when(repository.countOpenNotParkedByClass()).thenReturn(classCounts(0, 0, 0));
+    when(repository.countParkedByClass()).thenReturn(classCounts(0, 0, 0));
+    when(repository.countInFlightByClass(any(OffsetDateTime.class)))
+        .thenReturn(classCounts(0, 0, 0));
+    when(repository.findOldestOpenSinceByClass()).thenReturn(classSince(null, null, null));
+  }
+
+  private double classGauge(String name, String priority) {
+    return registry.get(name).tag(OutboxMetrics.TAG_PRIORITY, priority).gauge().value();
+  }
+
+  private static final List<String> CLASS_METERS =
+      List.of(
+          OutboxMetrics.PRIORITY_PENDING,
+          OutboxMetrics.PRIORITY_PARKED,
+          OutboxMetrics.PRIORITY_IN_FLIGHT,
+          OutboxMetrics.PRIORITY_RELAY_LAG,
+          OutboxMetrics.PRIORITY_RELAYED,
+          OutboxMetrics.PRIORITY_WAIT);
+
+  /** With the classes off - the default - there is no class meter and no class statement. */
+  @Test
+  void withTheClassesOff_noClassMeterExists_andARefreshReadsNoClass() {
+    metrics.refresh();
+    metrics.recordRelayedOfClass(OutboxPriority.HIGH, Duration.ofSeconds(1));
+
+    for (String meter : CLASS_METERS) {
+      assertThat(registry.find(meter).meters()).as(meter).isEmpty();
+    }
+    verify(repository, never()).countOpenNotParkedByClass();
+    verify(repository, never()).countParkedByClass();
+    verify(repository, never()).countInFlightByClass(any(OffsetDateTime.class));
+    verify(repository, never()).findOldestOpenSinceByClass();
+  }
+
+  /** Switched on: six meters, each three series - there from the start, not from the first row. */
+  @Test
+  void withTheClassesOn_everyClassMeter_isThreeSeriesFromTheStart() {
+    metrics.byPriorityClass();
+
+    for (String meter : CLASS_METERS) {
+      assertThat(registry.find(meter).meters())
+          .as(meter)
+          .extracting(m -> m.getId().getTag(OutboxMetrics.TAG_PRIORITY))
+          .containsExactlyInAnyOrder("high", "normal", "low");
+    }
+    // not refreshed yet: no value, never a misleading zero
+    assertThat(classGauge(OutboxMetrics.PRIORITY_PENDING, "high")).isNaN();
+    assertThat(classGauge(OutboxMetrics.PRIORITY_RELAY_LAG, "low")).isNaN();
+    // the meters by lane are untouched: still two series each
+    assertThat(registry.find(OutboxMetrics.PENDING).gauges()).hasSize(2);
+  }
+
+  @Test
+  void aRefresh_setsEachClassesGauges_pendingIncludesParked() {
+    metrics.byPriorityClass();
+    when(repository.countOpenNotParkedByClass()).thenReturn(classCounts(1, 20, 300));
+    when(repository.countParkedByClass()).thenReturn(classCounts(0, 2, 30));
+    when(repository.countInFlightByClass(any(OffsetDateTime.class)))
+        .thenReturn(classCounts(1, 4, 3));
+    Instant now = Instant.now();
+    when(repository.findOldestOpenSinceByClass())
+        .thenReturn(classSince(null, now.minusSeconds(90), now.minusSeconds(600)));
+
+    metrics.refresh();
+
+    assertThat(classGauge(OutboxMetrics.PRIORITY_PENDING, "high")).isEqualTo(1d);
+    assertThat(classGauge(OutboxMetrics.PRIORITY_PENDING, "normal")).isEqualTo(22d);
+    assertThat(classGauge(OutboxMetrics.PRIORITY_PENDING, "low")).isEqualTo(330d);
+    assertThat(classGauge(OutboxMetrics.PRIORITY_PARKED, "high")).isZero();
+    assertThat(classGauge(OutboxMetrics.PRIORITY_PARKED, "normal")).isEqualTo(2d);
+    assertThat(classGauge(OutboxMetrics.PRIORITY_PARKED, "low")).isEqualTo(30d);
+    assertThat(classGauge(OutboxMetrics.PRIORITY_IN_FLIGHT, "high")).isEqualTo(1d);
+    assertThat(classGauge(OutboxMetrics.PRIORITY_IN_FLIGHT, "normal")).isEqualTo(4d);
+    assertThat(classGauge(OutboxMetrics.PRIORITY_IN_FLIGHT, "low")).isEqualTo(3d);
+    // each class's own lag, in seconds; a class with nothing deliverable does not lag
+    assertThat(classGauge(OutboxMetrics.PRIORITY_RELAY_LAG, "high")).isZero();
+    assertThat(classGauge(OutboxMetrics.PRIORITY_RELAY_LAG, "normal")).isBetween(85d, 95d);
+    assertThat(classGauge(OutboxMetrics.PRIORITY_RELAY_LAG, "low")).isBetween(595d, 605d);
+  }
+
+  /** A class statement that fails is a failed refresh: every gauge NaN, the lanes' too. */
+  @Test
+  void aFailedClassStatement_isAFailedRefresh() {
+    metrics.byPriorityClass();
+    noRowOfAnyClass();
+    metrics.refresh();
+    assertThat(classGauge(OutboxMetrics.PRIORITY_PENDING, "low")).isZero();
+
+    when(repository.countParkedByClass()).thenThrow(new IllegalStateException("database gone"));
+    metrics.refresh();
+
+    for (String priority : List.of("high", "normal", "low")) {
+      assertThat(classGauge(OutboxMetrics.PRIORITY_PENDING, priority)).isNaN();
+      assertThat(classGauge(OutboxMetrics.PRIORITY_RELAY_LAG, priority)).isNaN();
+    }
+    assertThat(gauge(OutboxMetrics.PENDING, CONCURRENT)).isNaN();
+  }
+
+  /** A relayed row counts in its OWN class - none is NORMAL - and its wait only when given. */
+  @Test
+  void aRelayedRow_countsInItsOwnClass_andItsWaitOnlyAtItsFirstAttempt() {
+    metrics.byPriorityClass();
+
+    metrics.recordRelayedOfClass(OutboxPriority.HIGH, Duration.ofMillis(40));
+    metrics.recordRelayedOfClass(OutboxPriority.HIGH, null); // sent before: no wait recorded
+    metrics.recordRelayedOfClass(null, Duration.ofSeconds(2));
+    metrics.recordRelayedOfClass(OutboxPriority.LOW, Duration.ofSeconds(-1)); // clocks apart
+
+    assertThat(classCounter("high")).isEqualTo(2d);
+    assertThat(classCounter("normal")).isEqualTo(1d);
+    assertThat(classCounter("low")).isEqualTo(1d);
+    assertThat(classTimer("high").count()).isEqualTo(1);
+    assertThat(classTimer("high").totalTime(TimeUnit.MILLISECONDS)).isEqualTo(40d);
+    assertThat(classTimer("normal").totalTime(TimeUnit.MILLISECONDS)).isEqualTo(2000d);
+    assertThat(classTimer("low").count()).isEqualTo(1);
+    assertThat(classTimer("low").totalTime(TimeUnit.MILLISECONDS)).isZero();
+  }
+
+  private double classCounter(String priority) {
+    return registry
+        .get(OutboxMetrics.PRIORITY_RELAYED)
+        .tag(OutboxMetrics.TAG_PRIORITY, priority)
+        .counter()
+        .count();
+  }
+
+  private Timer classTimer(String priority) {
+    return registry
+        .get(OutboxMetrics.PRIORITY_WAIT)
+        .tag(OutboxMetrics.TAG_PRIORITY, priority)
+        .timer();
   }
 }

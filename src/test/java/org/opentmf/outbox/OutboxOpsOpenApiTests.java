@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import java.lang.reflect.Method;
 import java.lang.reflect.RecordComponent;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -223,6 +224,27 @@ class OutboxOpsOpenApiTests {
       served.add(component.getName());
     }
     assertThat(documented).isEqualTo(served);
+  }
+
+  @Test
+  @DisplayName("priority is nullable, never required, and names the three classes (1.13.0)")
+  void thePriorityClassIsNullable_notRequired_andNamesTheClasses() {
+    Map<String, Object> row = component("schemas", "OutboxRow");
+    @SuppressWarnings("unchecked")
+    Map<String, Object> priority =
+        (Map<String, Object>) ((Map<String, Object>) row.get("properties")).get("priority");
+
+    // a row an earlier version wrote has no class: the view serves the property as null
+    assertThat(priority.get("type")).isEqualTo(Arrays.asList("string", "null"));
+    List<Object> classes = new ArrayList<>();
+    for (OutboxPriority each : OutboxPriority.values()) {
+      classes.add(each.name());
+    }
+    classes.add(null);
+    assertThat(priority.get("enum")).isEqualTo(classes);
+    assertThat(row)
+        .as("a consumer's contract at an earlier paste stays valid: the row requires nothing")
+        .doesNotContainKey("required");
   }
 
   @Test

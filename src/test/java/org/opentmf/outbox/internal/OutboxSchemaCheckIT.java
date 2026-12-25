@@ -6,6 +6,7 @@ import static org.awaitility.Awaitility.await;
 
 import com.sun.net.httpserver.HttpServer;
 import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -13,6 +14,7 @@ import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Duration;
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -22,6 +24,8 @@ import liquibase.resource.DirectoryResourceAccessor;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.opentmf.outbox.OutboxHeaders;
+import org.opentmf.outbox.OutboxMaintenanceService;
+import org.opentmf.outbox.OutboxRowView;
 import org.opentmf.outbox.OutboxTestApplication;
 import org.springframework.boot.WebApplicationType;
 import org.springframework.boot.builder.SpringApplicationBuilder;
@@ -29,6 +33,7 @@ import org.springframework.context.ConfigurableApplicationContext;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.postgresql.PostgreSQLContainer;
+import tools.jackson.databind.json.JsonMapper;
 
 /**
  * The start-time schema check (OUTBOX-IDEMPOTENCY-KEY-REPEATS-AFTER-RESTORE-1, changeset 009), each
@@ -80,6 +85,11 @@ class OutboxSchemaCheckIT {
   }
 
   private ConfigurableApplicationContext start(boolean liquibase, String ddlAuto) {
+    return start(liquibase, ddlAuto, "classpath:db/test-changelog.xml", false);
+  }
+
+  private ConfigurableApplicationContext start(
+      boolean liquibase, String ddlAuto, String changelog, boolean priorityClasses) {
     return new SpringApplicationBuilder(OutboxTestApplication.class)
         .web(WebApplicationType.NONE)
         .properties(
@@ -88,9 +98,10 @@ class OutboxSchemaCheckIT {
             "spring.datasource.url=" + url,
             "spring.datasource.username=" + postgres.getUsername(),
             "spring.datasource.password=" + postgres.getPassword(),
-            "spring.liquibase.change-log=classpath:db/test-changelog.xml",
+            "spring.liquibase.change-log=" + changelog,
             "spring.liquibase.enabled=" + liquibase,
             "spring.jpa.hibernate.ddl-auto=" + ddlAuto,
+            "opentmf.outbox.priority.enabled=" + priorityClasses,
             "opentmf.outbox.sweep-interval=1s")
         .run();
   }
@@ -210,11 +221,141 @@ class OutboxSchemaCheckIT {
     }
   }
 
+  /**
+   * A row a 1.12.0 service wrote - it never had the column - read by this version after the
+   * upgrade: the ops view serves it with {@code priority} PRESENT AND NULL, as the OpenAPI
+   * fragment declares the property (nullable, not required), and the relay treats it as NORMAL.
+   */
+  @Test
+  void aRowWrittenBy1120_isServedWithANullPriority_afterTheUpgrade() throws Exception {
+    url = aDatabaseAt(RELEASED_1_12_0);
+    sql(
+        url,
+        "insert into outbox (aggregate_type, aggregate_id, event_type, destination, payload,"
+            + " created_on, attempts, next_attempt_on, release_at) values ('a', 'b', 'e',"
+            + " 'topic-of-1.12.0', '{}', now(), 0, now(), now() + interval '1 hour')");
+
+    try (ConfigurableApplicationContext context = start(true, "validate")) {
+      OutboxRowView view = context.getBean(OutboxMaintenanceService.class).inspect(1L);
+
+      assertThat(view.priority()).isNull();
+      assertThat(JsonMapper.builder().build().writeValueAsString(view))
+          .contains("\"destination\":\"topic-of-1.12.0\"")
+          .endsWith(",\"priority\":null}");
+    }
+  }
+
   /** The statements the error names are the ones a deployment applies; then the start goes on. */
   @Test
   void theNamedStatementApplied_theStartGoesOn() throws SQLException {
     sql(url, OutboxSchemaCheck.STATEMENT, OutboxSchemaCheck.PRIORITY_STATEMENT);
     try (ConfigurableApplicationContext context = start(false, "validate")) {
+      assertThat(context.isRunning()).isTrue();
+    }
+  }
+
+  // ------------------------------------------------ the indexes of the priority classes (1.13.0)
+
+  private static final String WITH_THE_CLASS_INDEXES = "classpath:db/test-changelog-priority.xml";
+
+  private static Throwable libraryError(Throwable failure) {
+    Throwable cause = failure;
+    while (cause != null && !(cause instanceof IllegalStateException)) {
+      cause = cause.getCause();
+    }
+    return cause;
+  }
+
+  /** The classes switched on without their indexes: refused, naming the four and the changelog. */
+  @Test
+  void theClassesOn_withoutTheirIndexes_refusesTheStart_namingEachIndexAndTheChangelog() {
+    Throwable failure =
+        catchThrowable(
+            () -> start(true, "validate", "classpath:db/test-changelog.xml", true).close());
+
+    assertThat(failure).as("the start is refused").isNotNull();
+    assertThat(libraryError(failure))
+        .as("the library's error is in the cause chain")
+        .isNotNull()
+        .hasMessageContaining("opentmf.outbox.priority.enabled is true")
+        .hasMessageContaining(
+            "missing: [ix_outbox_priority_keyed, ix_outbox_priority_unkeyed,"
+                + " ix_outbox_priority_since, ix_outbox_priority_parked]")
+        .hasMessageContaining("invalid: []")
+        .hasMessageContaining(OutboxSchemaCheck.PRIORITY_CHANGELOG);
+  }
+
+  /** The same database with the classes off starts: a service that uses no class needs none. */
+  @Test
+  void theClassesOff_withoutTheirIndexes_starts() {
+    try (ConfigurableApplicationContext context = start(true, "validate")) {
+      assertThat(context.isRunning()).isTrue();
+    }
+  }
+
+  /** The changelog of the class indexes included: the start goes on, with the four indexes. */
+  @Test
+  void theClassesOn_withTheirChangelogIncluded_starts() throws SQLException {
+    try (ConfigurableApplicationContext context =
+        start(true, "validate", WITH_THE_CLASS_INDEXES, true)) {
+      assertThat(context.isRunning()).isTrue();
+    }
+    for (String index : OutboxSchemaCheck.PRIORITY_INDEXES) {
+      sql(url, "select cast('" + index + "' as regclass)");
+    }
+  }
+
+  /**
+   * An index whose concurrent build failed is there but INVALID, and the planner never reads it:
+   * the start is refused naming it as invalid, not as missing - and no other.
+   */
+  @Test
+  void theClassesOn_oneIndexInvalid_refusesTheStart_namingItInvalid() throws SQLException {
+    start(true, "validate", WITH_THE_CLASS_INDEXES, false).close();
+    sql(
+        url, // what a failed CREATE INDEX CONCURRENTLY leaves behind
+        "update pg_index set indisvalid = false"
+            + " where indexrelid = cast('ix_outbox_priority_since' as regclass)");
+
+    Throwable failure =
+        catchThrowable(() -> start(false, "validate", WITH_THE_CLASS_INDEXES, true).close());
+
+    assertThat(failure).as("the start is refused").isNotNull();
+    assertThat(libraryError(failure))
+        .as("the library's error is in the cause chain")
+        .isNotNull()
+        .hasMessageContaining("missing: []")
+        .hasMessageContaining("invalid: [ix_outbox_priority_since]")
+        .hasMessageContaining(OutboxSchemaCheck.PRIORITY_CHANGELOG);
+  }
+
+  /**
+   * The changeset is its own cure for an invalid index: run again (as a deployment does after it
+   * marked the changeset to run again) it drops the index and builds it, and the start goes on.
+   */
+  @Test
+  void anInvalidIndex_isDroppedAndBuiltAgain_byTheChangesetsOwnStatements() throws Exception {
+    start(true, "validate", WITH_THE_CLASS_INDEXES, false).close();
+    sql(
+        url,
+        "update pg_index set indisvalid = false"
+            + " where indexrelid = cast('ix_outbox_priority_since' as regclass)");
+    String changelog;
+    try (var in =
+        getClass().getClassLoader().getResourceAsStream(OutboxSchemaCheck.PRIORITY_CHANGELOG)) {
+      changelog = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+    }
+    List<String> statements =
+        Arrays.stream(changelog.split(";\\s*\\n"))
+            .map(each -> each.replaceAll("(?m)^--.*$", "").strip())
+            .filter(each -> each.contains("ix_outbox_priority_since"))
+            .toList();
+    assertThat(statements).as("the index's drop, build and comment").hasSize(3);
+
+    sql(url, statements.toArray(String[]::new));
+
+    try (ConfigurableApplicationContext context =
+        start(false, "validate", WITH_THE_CLASS_INDEXES, true)) {
       assertThat(context.isRunning()).isTrue();
     }
   }

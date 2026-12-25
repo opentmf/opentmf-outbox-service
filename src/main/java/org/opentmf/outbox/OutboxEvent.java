@@ -1,13 +1,16 @@
 package org.opentmf.outbox;
 
 import jakarta.persistence.Column;
+import jakarta.persistence.ColumnResult;
 import jakarta.persistence.Convert;
 import jakarta.persistence.Entity;
+import jakarta.persistence.EntityResult;
 import jakarta.persistence.EnumType;
 import jakarta.persistence.Enumerated;
 import jakarta.persistence.GeneratedValue;
 import jakarta.persistence.GenerationType;
 import jakarta.persistence.Id;
+import jakarta.persistence.SqlResultSetMapping;
 import jakarta.persistence.Table;
 import java.time.OffsetDateTime;
 import java.util.UUID;
@@ -43,6 +46,18 @@ import org.opentmf.outbox.internal.OutboxPriorityConverter;
 @DynamicInsert
 @DynamicUpdate
 @Table(name = "outbox")
+// the relay's claim by priority class (1.13.0): the row, then what the claim says of it
+@SqlResultSetMapping(
+    name = "OutboxEvent.priorityClaim",
+    entities = @EntityResult(entityClass = OutboxEvent.class),
+    columns = {
+      @ColumnResult(name = "claim_walk", type = Integer.class),
+      @ColumnResult(name = "claim_pos", type = Long.class),
+      @ColumnResult(name = "claim_key_pos", type = Integer.class),
+      @ColumnResult(name = "claim_until_1", type = String.class),
+      @ColumnResult(name = "claim_until_2", type = String.class),
+      @ColumnResult(name = "claim_until_3", type = String.class)
+    })
 public class OutboxEvent {
 
   /** Own identity — DB identity column; the relay publishes in {@code id} order. */

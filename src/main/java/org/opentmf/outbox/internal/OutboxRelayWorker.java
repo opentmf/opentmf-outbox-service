@@ -6,6 +6,7 @@ import java.time.OffsetDateTime;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -24,6 +25,7 @@ import org.opentmf.outbox.OutboxBooking.Outcome;
 import org.opentmf.outbox.OutboxEvent;
 import org.opentmf.outbox.OutboxFailureText;
 import org.opentmf.outbox.OutboxLeaseLapsedException;
+import org.opentmf.outbox.OutboxPriority;
 import org.opentmf.outbox.OutboxProperties;
 import org.opentmf.outbox.OutboxPublisher;
 import org.opentmf.outbox.OutboxPublisher.ExhaustionOutcome;
@@ -31,6 +33,7 @@ import org.opentmf.outbox.OutboxPublisher.Lane;
 import org.opentmf.outbox.OutboxRelayedListener;
 import org.opentmf.outbox.OutboxSendError;
 import org.opentmf.outbox.TerminalOutboxException;
+import org.opentmf.outbox.internal.OutboxPriorityTurns.Pick;
 import org.springframework.transaction.support.TransactionOperations;
 
 /**
@@ -135,6 +138,12 @@ class OutboxRelayWorker {
 
   /** The CONCURRENT claim's round-robin key cursor - read and moved on the relay thread only. */
   private String keyCursor = "";
+
+  /**
+   * The claim by priority class's cursors and owed rows (1.13.0) - relay thread only, and made by
+   * the first such claim: with {@code opentmf.outbox.priority.enabled} false there is none.
+   */
+  private OutboxPriorityTurns turns;
 
   /**
    * The CONCURRENT rows this pod holds in the lane's queue, not yet sending (1.9.0): a claim never
@@ -348,7 +357,10 @@ class OutboxRelayWorker {
     }
     try {
       long startedAt = System.nanoTime();
-      Claimed claimed = tx.execute(status -> claimConcurrent(clock.now(), room));
+      Claimed claimed =
+          properties.getPriority().isEnabled()
+              ? tx.execute(status -> claimConcurrentByClass(clock.now(), room))
+              : tx.execute(status -> claimConcurrent(clock.now(), room));
       return committed(claimed, startedAt);
     } catch (RuntimeException ex) {
       log.error("Outbox CONCURRENT claim failed; the sweep will retry", ex);
@@ -423,6 +435,77 @@ class OutboxRelayWorker {
       keyCursor = lastKey;
     }
     return new Claimed(all, skipping ? leased.size() >= room : rows.size() >= limit, runs);
+  }
+
+  /**
+   * The CONCURRENT claim BY PRIORITY CLASS (1.13.0), run in place of {@link #claimConcurrent}
+   * while {@code opentmf.outbox.priority.enabled} is true: ONE statement ({@link
+   * OutboxPriorityClaimSql#CLAIM}) picks up to {@code room} rows over the three classes - the rows
+   * the two lower classes are owed first ({@link OutboxPriorityTurns}), then the most urgent class
+   * - each class round-robin over its own keys from its own cursor. Everything behind the pick is
+   * {@link #claimConcurrent}'s, unchanged and blind to the class: the key locks and the re-check
+   * across pods, the rows this pod still holds queued, the claim pause, the keys' runs, the stamp.
+   * What is taken of a key is its first due row whatever its class, so a key's rows keep their
+   * order; an urgent row brings the rows of its key before it along.
+   *
+   * <p>The rows are handed over most urgent class first. Full when it filled the room, or when a
+   * class's walk stopped at its step bound with keys still ahead: the relay then claims again at
+   * once.
+   */
+  private Claimed claimConcurrentByClass(OffsetDateTime now, int room) {
+    if (turns == null) {
+      turns = new OutboxPriorityTurns(properties.getPriority().getReservedShare());
+    }
+    boolean skipping = anyPaused();
+    int limit = skipping ? room * SKIP_WINDOW : room;
+    turns.owe(room);
+    List<Pick> picks = new ArrayList<>();
+    String[] until = new String[OutboxPriorityTurns.LOW + 1];
+    for (Object[] row :
+        repository.claimByPriority(
+            now,
+            turns.cursor(OutboxPriorityTurns.HIGH),
+            turns.cursor(OutboxPriorityTurns.NORMAL),
+            turns.cursor(OutboxPriorityTurns.LOW),
+            limit,
+            OutboxPriorityTurns.steps(limit),
+            turns.owed(OutboxPriorityTurns.NORMAL),
+            turns.owed(OutboxPriorityTurns.LOW))) {
+      if (row[0] != null) {
+        picks.add(
+            new Pick((OutboxEvent) row[0], (Integer) row[1], (Long) row[2], (Integer) row[3]));
+      }
+      until[OutboxPriorityTurns.HIGH] = (String) row[4];
+      until[OutboxPriorityTurns.NORMAL] = (String) row[5];
+      until[OutboxPriorityTurns.LOW] = (String) row[6];
+    }
+    picks.sort(turns.picked());
+    Map<Long, Pick> byId = new HashMap<>();
+    picks.forEach(pick -> byId.put(pick.row().getId(), pick));
+    List<OutboxEvent> candidates =
+        acrossPods(picks.stream().map(Pick::row).toList(), now).stream()
+            // still queued here, its lease lapsed: it keeps its place, never a second one
+            .filter(row -> !queuedHere.containsKey(row.getId()))
+            .toList();
+    List<Leased> leased = new ArrayList<>();
+    int taken = leaseTaken(candidates, room, Lane.CONCURRENT, now, leased);
+    // the hand-off queue is first in, first out: the most urgent class goes in first
+    leased.sort(
+        Comparator.comparing(
+            (Leased row) -> byId.get(row.event.getId()),
+            Comparator.comparing(Pick::walk).thenComparing(Pick::pos)));
+    List<List<Leased>> runs = keyRuns(leased, room - leased.size(), now);
+    List<Leased> all = runs.stream().flatMap(List::stream).toList();
+    stampAll(all);
+    turns.settle(
+        picks,
+        candidates.subList(taken, candidates.size()).stream()
+            .map(OutboxEvent::getId)
+            .collect(Collectors.toSet()),
+        leased.stream().map(row -> row.event.getId()).collect(Collectors.toSet()),
+        until);
+    boolean full = skipping ? leased.size() >= room : picks.size() >= limit;
+    return new Claimed(all, full || turns.sweeping(), runs);
   }
 
   /**
@@ -1177,7 +1260,27 @@ class OutboxRelayWorker {
     }
     String destination = row.getDestination();
     int tries = row.getAttempts() + 1;
-    return () -> metrics.recordRelayed(destination, tries);
+    if (row.getLane() != Lane.CONCURRENT) {
+      return () -> metrics.recordRelayed(destination, tries);
+    }
+    // by priority class (1.13.0; nothing while the classes are off): the CONCURRENT lane's rows
+    OutboxPriority priority = row.getPriority();
+    Duration waited = tries == 1 ? waited(row, leased.sendStartedAt) : null;
+    return () -> {
+      metrics.recordRelayed(destination, tries);
+      metrics.recordRelayedOfClass(priority, waited);
+    };
+  }
+
+  /** From the instant the row became deliverable - its hold's end, if later - to its send. */
+  private static Duration waited(OutboxEvent row, Instant sendStartedAt) {
+    OffsetDateTime since = row.getCreatedOn();
+    if (row.getReleaseAt() != null && (since == null || row.getReleaseAt().isAfter(since))) {
+      since = row.getReleaseAt();
+    }
+    return since == null || sendStartedAt == null
+        ? null
+        : Duration.between(since.toInstant(), sendStartedAt);
   }
 
   private Runnable bookFailure(Leased leased, RuntimeException ex, boolean withHook) {

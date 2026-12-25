@@ -39,13 +39,19 @@ public final class ChildPod {
    * @param properties the pod's Spring properties
    */
   static ChildPod start(String name, String script, Map<String, String> properties) {
+    return start(name, script, properties, System.getProperty("java.class.path"));
+  }
+
+  /** {@link #start(String, String, Map)} on a class path of the child's own. */
+  static ChildPod start(
+      String name, String script, Map<String, String> properties, String classPath) {
     String java = ProcessHandle.current().info().command().orElse("java");
     List<String> command = new ArrayList<>();
     command.add(java);
     command.add("-Dit.child=true");
     command.add("-Dit.child.script=" + script);
     command.add("-cp");
-    command.add(System.getProperty("java.class.path"));
+    command.add(classPath);
     command.add(ChildPodMain.class.getName());
     properties.forEach((k, v) -> command.add("--" + k + "=" + v));
     try {

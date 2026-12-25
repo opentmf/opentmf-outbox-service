@@ -2,6 +2,7 @@ package org.opentmf.outboxinvariants;
 
 import static org.awaitility.Awaitility.await;
 
+import java.io.File;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.Files;
@@ -20,6 +21,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.stream.Collectors;
 import org.awaitility.Awaitility;
 import org.awaitility.core.ConditionTimeoutException;
 import org.springframework.boot.builder.SpringApplicationBuilder;
@@ -144,6 +146,53 @@ public final class Scenario implements AutoCloseable {
     return child;
   }
 
+  /** The previous release's jar, copied by the build ({@code -Dit.previous-release-jar}). */
+  static final String PREVIOUS_RELEASE_JAR = "it.previous-release-jar";
+
+  /**
+   * A pod of the PREVIOUS RELEASE in a child JVM: this JVM's class path with the library's own
+   * classes replaced by the released jar, so the harness's pod runs the statements that release
+   * runs - beside pods of this build, on the one table. Its Liquibase is off: the schema is this
+   * build's, already migrated, as in a rolling upgrade.
+   */
+  public ChildPod startPreviousReleasePod(String podName, String script, String... overrides) {
+    String jar = System.getProperty(PREVIOUS_RELEASE_JAR);
+    if (jar == null || !Files.isRegularFile(Path.of(jar))) {
+      throw new IllegalStateException(
+          "the previous release's jar is not at -D%s=%s: the build copies it there"
+              .formatted(PREVIOUS_RELEASE_JAR, jar));
+    }
+    List<String> classPath = new ArrayList<>();
+    boolean replaced = false;
+    for (String entry : System.getProperty("java.class.path").split(File.pathSeparator)) {
+      // the library's own classes; the JaCoCo copy of them under a coverage run included
+      if (Path.of(entry).endsWith(Path.of("target", "classes"))) {
+        classPath.add(jar);
+        replaced = true;
+      } else {
+        classPath.add(entry);
+      }
+    }
+    if (!replaced) {
+      throw new IllegalStateException("no target/classes entry on the class path to replace");
+    }
+    Map<String, String> props = new LinkedHashMap<>(properties);
+    props.put("spring.application.name", "inv-" + name);
+    props.put("spring.datasource.url", Infra.podJdbcUrl());
+    props.put("spring.datasource.username", Infra.username());
+    props.put("spring.datasource.password", Infra.password());
+    props.put("spring.liquibase.enabled", "false");
+    props.put("it.pod", podName);
+    for (String override : overrides) {
+      int eq = override.indexOf('=');
+      props.put(override.substring(0, eq), override.substring(eq + 1));
+    }
+    ChildPod child =
+        ChildPod.start(podName, script, props, String.join(File.pathSeparator, classPath));
+    children.add(child);
+    return child;
+  }
+
   public Pod pod(int index) {
     return pods.get(index);
   }
@@ -225,6 +274,29 @@ public final class Scenario implements AutoCloseable {
             .formatted(destinationPrefix, rowsPerKey, keys));
   }
 
+  /**
+   * The same flood with a priority class on every row ({@code null}: no class), and with or
+   * without an ordering key: {@code rowsPerKey} rows for each of {@code keys} destinations.
+   */
+  public static void insertConcurrent(
+      String destinationPrefix, int keys, int rowsPerKey, String priority, boolean keyed) {
+    sql(
+        """
+        insert into outbox (aggregate_type, aggregate_id, event_type, destination, payload,
+          created_on, attempts, next_attempt_on, lane, ordering_key, priority)
+        select 'it', 'k' || k, 'it.flood.v1', '%1$s' || k, '{}', now(), 0, now(), 'CONCURRENT',
+          %4$s, %5$s
+        from generate_series(1, %2$d) r, generate_series(1, %3$d) k
+        order by r, k\
+        """
+            .formatted(
+                destinationPrefix,
+                rowsPerKey,
+                keys,
+                keyed ? "'" + destinationPrefix + "' || k" : "null",
+                priority == null ? "null" : "'" + priority + "'"));
+  }
+
   /** The first column of the first row of a query, as text (null when no row). */
   public static String sql1(String query) {
     try (Connection c = Infra.connect();
@@ -246,6 +318,19 @@ public final class Scenario implements AutoCloseable {
     }
   }
 
+  /** The open rows, less those the scenario says may stay open (held, or their transport down). */
+  private static long open(Expect expect) {
+    String open = "relayed_on is null and cancelled_on is null and parked_on is null";
+    if (expect.mayStayOpen.isEmpty()) {
+      return count(open);
+    }
+    return count(
+        open
+            + expect.mayStayOpen.stream()
+                .map(String::valueOf)
+                .collect(Collectors.joining(",", " and id not in (", ")")));
+  }
+
   /**
    * Waits until nothing is open, sending or leased (or the timeout), then checks every invariant;
    * returns the findings - empty when all hold.
@@ -258,7 +343,7 @@ public final class Scenario implements AutoCloseable {
           .atMost(quiescence)
           .until(
               () ->
-                  count("relayed_on is null and cancelled_on is null and parked_on is null") == 0
+                  open(expect) == 0
                       && Receiver.sending().isEmpty()
                       && count("claimed_until > now() and relayed_on is null") == 0);
     } catch (ConditionTimeoutException ex) {
@@ -267,7 +352,7 @@ public final class Scenario implements AutoCloseable {
           "not quiescent within %s: %d open, %d sending, %d leased"
               .formatted(
                   quiescence,
-                  count("relayed_on is null and cancelled_on is null and parked_on is null"),
+                  open(expect),
                   Receiver.sending().size(),
                   count("claimed_until > now() and relayed_on is null")));
     }
@@ -299,6 +384,7 @@ public final class Scenario implements AutoCloseable {
       throw new UncheckedIOException(ex);
     }
     System.out.println(findings);
+    findings.reported = findings.figures.size();
   }
 
   @Override

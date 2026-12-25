@@ -75,6 +75,10 @@
          spirit and a lockstep coupling in practice). Direct property pin. -->
     <tmf630-toolkit.version>3.6.0</tmf630-toolkit.version>
 
+    <!-- The release the invariants suite runs a pod of beside this build's (the invariants
+         profile copies its jar): the latest one released. -->
+    <previous-release.version>1.12.0</previous-release.version>
+
     <!-- Non-BOM-managed pins live here so versions:display-property-updates sees them. -->
     <archunit.version>1.5.1</archunit.version>
     <jacoco-maven-plugin.version>0.8.16</jacoco-maven-plugin.version>
@@ -477,6 +481,33 @@
       <id>invariants</id>
       <build>
         <plugins>
+          <!-- The previous release's jar, for the invariants' pod of the previous release (a
+               rolling upgrade: pods of both versions on the one table). Never on a class path
+               of the build itself - a child JVM of that one cell reads it. -->
+          <plugin>
+            <groupId>org.apache.maven.plugins</groupId>
+            <artifactId>maven-dependency-plugin</artifactId>
+            <executions>
+              <execution>
+                <id>previous-release-jar</id>
+                <phase>pre-integration-test</phase>
+                <goals>
+                  <goal>copy</goal>
+                </goals>
+                <configuration>
+                  <artifactItems>
+                    <artifactItem>
+                      <groupId>${project.groupId}</groupId>
+                      <artifactId>${project.artifactId}</artifactId>
+                      <version>${previous-release.version}</version>
+                    </artifactItem>
+                  </artifactItems>
+                  <outputDirectory>${project.build.directory}/previous-release</outputDirectory>
+                  <stripVersion>true</stripVersion>
+                </configuration>
+              </execution>
+            </executions>
+          </plugin>
           <plugin>
             <groupId>org.apache.maven.plugins</groupId>
             <artifactId>maven-failsafe-plugin</artifactId>
@@ -488,6 +519,9 @@
                   <goal>verify</goal>
                 </goals>
                 <configuration>
+                  <systemPropertyVariables>
+                    <it.previous-release-jar>${project.build.directory}/previous-release/${project.artifactId}.jar</it.previous-release-jar>
+                  </systemPropertyVariables>
                   <includes>
                     <include>org/opentmf/outboxinvariants/**/*IT.java</include>
                     <include>**/OutboxRelayThroughputIT.java</include>

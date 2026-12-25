@@ -16,6 +16,11 @@ import java.util.Set;
  * (null in lists) - the list exists for triage, not bulk export; the TMF630 fields param can
  * narrow further.
  *
+ * <p>{@code priority} (1.13.0) is the row's priority class as it was given at append - null for a
+ * row appended without one, by an earlier version too, which the relay treats as {@link
+ * OutboxPriority#NORMAL}. It rides as the raw fact: whether the relay reads it is the
+ * application's setting ({@code opentmf.outbox.priority.enabled}) and the row's lane.
+ *
  * <p>With {@code opentmf.outbox.ops.sensitive-in-views=false} (1.12.0) no view carries the row's
  * sensitive text - {@code payload} is null and {@code lastError} holds only the failure's KIND, its
  * exception's type name, never its message (for an HTTP 4xx or 5xx that message holds the
@@ -42,7 +47,52 @@ public record OutboxRowView(
     OffsetDateTime relayedOn,
     OffsetDateTime cancelledOn,
     String lastError,
-    String payload) {
+    String payload,
+    OutboxPriority priority) {
+
+  /** The record as it was up to 1.12.0: a view without a priority class. */
+  public OutboxRowView(
+      long id,
+      String aggregateType,
+      String aggregateId,
+      String eventType,
+      String destination,
+      String clientProfile,
+      String reference,
+      int attempts,
+      boolean parked,
+      boolean inFlight,
+      OffsetDateTime createdOn,
+      OffsetDateTime nextAttemptOn,
+      OffsetDateTime releaseAt,
+      OffsetDateTime parkedOn,
+      OffsetDateTime claimedUntil,
+      OffsetDateTime relayedOn,
+      OffsetDateTime cancelledOn,
+      String lastError,
+      String payload) {
+    this(
+        id,
+        aggregateType,
+        aggregateId,
+        eventType,
+        destination,
+        clientProfile,
+        reference,
+        attempts,
+        parked,
+        inFlight,
+        createdOn,
+        nextAttemptOn,
+        releaseAt,
+        parkedOn,
+        claimedUntil,
+        relayedOn,
+        cancelledOn,
+        lastError,
+        payload,
+        null);
+  }
 
   /** The longest kind served; a longer leading token is no type name of the relay's. */
   static final int KIND_MAX_LENGTH = 200;
@@ -97,7 +147,8 @@ public record OutboxRowView(
         event.getRelayedOn(),
         event.getCancelledOn(),
         sensitive ? event.getLastError() : kindOf(event.getLastError()),
-        withPayload && sensitive ? event.getPayload() : null);
+        withPayload && sensitive ? event.getPayload() : null,
+        event.getPriority());
   }
 
   /**

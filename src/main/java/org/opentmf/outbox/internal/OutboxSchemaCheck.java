@@ -2,7 +2,9 @@ package org.opentmf.outbox.internal;
 
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import javax.sql.DataSource;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.dao.DataAccessException;
@@ -50,7 +52,62 @@ final class OutboxSchemaCheck {
           new Probe("key_token", CHANGESET, STATEMENT),
           new Probe("priority", PRIORITY_CHANGESET, PRIORITY_STATEMENT));
 
+  /** The opt-in changelog of the priority classes' indexes (1.13.0). */
+  static final String PRIORITY_CHANGELOG = "db/changelog/opentmf-outbox-priority.sql";
+
+  /** The indexes the claim and the gauges by priority class read: that changelog's four. */
+  static final List<String> PRIORITY_INDEXES =
+      List.of(
+          "ix_outbox_priority_keyed",
+          "ix_outbox_priority_unkeyed",
+          "ix_outbox_priority_since",
+          "ix_outbox_priority_parked");
+
   private OutboxSchemaCheck() {}
+
+  /**
+   * {@link #check(DataSource)}, and with the priority classes switched on ({@code
+   * opentmf.outbox.priority.enabled=true}) the check that their four indexes are there and valid:
+   * without them every claim by class would read the whole backlog, so the start is refused with
+   * one error naming each index that is missing or INVALID (a concurrent build that failed) and
+   * the changelog that builds them. With the switch off nothing of this runs: a service that does
+   * not use the classes never needs the indexes.
+   */
+  static OutboxSchemaCheck check(DataSource dataSource, boolean priorityClasses) {
+    OutboxSchemaCheck checked = check(dataSource);
+    if (!priorityClasses) {
+      return checked;
+    }
+    Map<String, Boolean> found = new HashMap<>();
+    try {
+      new JdbcTemplate(dataSource)
+          .query(
+              "select c.relname, i.indisvalid from pg_index i"
+                  + " join pg_class c on c.oid = i.indexrelid"
+                  + " where i.indrelid = cast('outbox' as regclass)",
+              row -> {
+                found.put(row.getString(1), row.getBoolean(2));
+              });
+    } catch (DataAccessException ex) {
+      log.warn(
+          "Outbox priority index check not run - the probe failed; the start goes on", ex);
+      return checked;
+    }
+    List<String> missing =
+        PRIORITY_INDEXES.stream().filter(index -> !found.containsKey(index)).toList();
+    List<String> invalid =
+        PRIORITY_INDEXES.stream().filter(index -> Boolean.FALSE.equals(found.get(index))).toList();
+    if (!missing.isEmpty() || !invalid.isEmpty()) {
+      throw new IllegalStateException(
+          ("opentmf.outbox.priority.enabled is true, and the outbox table lacks the indexes the"
+                  + " claim by priority class reads - missing: %s, invalid: %s. Include %s in the"
+                  + " application's Liquibase changelog, after db/changelog/opentmf-outbox.sql (it"
+                  + " builds them CONCURRENTLY; an invalid index is one whose build failed - the"
+                  + " changeset drops and builds it again), or switch the classes off.")
+              .formatted(missing, invalid, PRIORITY_CHANGELOG));
+    }
+    return checked;
+  }
 
   /**
    * Checks the outbox table behind {@code dataSource}; refuses the start if a column changeset is

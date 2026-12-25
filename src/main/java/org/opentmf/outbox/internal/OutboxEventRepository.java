@@ -13,6 +13,7 @@ import org.opentmf.outbox.OutboxWriter;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Lock;
 import org.springframework.data.jpa.repository.Modifying;
+import org.springframework.data.jpa.repository.NativeQuery;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.jpa.repository.QueryHints;
 import org.springframework.data.querydsl.QuerydslPredicateExecutor;
@@ -64,6 +65,30 @@ public interface OutboxEventRepository
   @Query(value = OutboxClaimSql.CONCURRENT, nativeQuery = true)
   List<OutboxEvent> claimConcurrent(
       @Param("now") OffsetDateTime now, @Param("after") String after, @Param("limit") int limit);
+
+  /**
+   * The CONCURRENT lane's claim BY PRIORITY CLASS (1.13.0, {@link OutboxPriorityClaimSql#CLAIM}),
+   * run in place of {@link #claimConcurrent} and its wrap pass while {@code
+   * opentmf.outbox.priority.enabled} is true: the same eligibility and the same ORDERING-KEY rule,
+   * the rows picked by class. The rows are CANDIDATES, as {@link #claimConcurrent}'s are.
+   *
+   * @return per row: the row, its walk (1 HIGH, 2 NORMAL, 3 LOW), its place in the walk, a keyed
+   *     head's place among the walk's keys, then - the same on every row - how far each class's
+   *     walk got when its step bound stopped it; ONE row without an outbox row when none was
+   *     locked
+   */
+  @NativeQuery(
+      value = OutboxPriorityClaimSql.CLAIM,
+      sqlResultSetMapping = OutboxPriorityClaimSql.MAPPING)
+  List<Object[]> claimByPriority(
+      @Param("now") OffsetDateTime now,
+      @Param("after1") String afterHigh,
+      @Param("after2") String afterNormal,
+      @Param("after3") String afterLow,
+      @Param("limit") int limit,
+      @Param("steps") int steps,
+      @Param("reservedNormal") int reservedNormal,
+      @Param("reservedLow") int reservedLow);
 
   /**
    * The keys of the heads the first pass would find above {@code after}, up to {@code limit}, with
@@ -202,6 +227,44 @@ public interface OutboxEventRepository
 
     long getConcurrent();
   }
+
+  /** A gauge's three priority classes, from one statement (1.13.0): CONCURRENT rows only. */
+  interface ClassCounts {
+    long getHigh();
+
+    long getNormal();
+
+    long getLow();
+  }
+
+  /** Each class's oldest open instant; {@code null} = no open row of the class, parked aside. */
+  interface ClassSince {
+    Instant getHigh();
+
+    Instant getNormal();
+
+    Instant getLow();
+  }
+
+  /** Per class, the open rows that are not parked ({@link OutboxPriorityGaugeSql}, 1.13.0). */
+  @QueryHints(@QueryHint(name = GAUGE_TIMEOUT_HINT, value = GAUGE_TIMEOUT_MILLIS))
+  @Query(value = OutboxPriorityGaugeSql.OPEN_NOT_PARKED, nativeQuery = true)
+  ClassCounts countOpenNotParkedByClass();
+
+  /** Per class, the parked rows. */
+  @QueryHints(@QueryHint(name = GAUGE_TIMEOUT_HINT, value = GAUGE_TIMEOUT_MILLIS))
+  @Query(value = OutboxPriorityGaugeSql.PARKED, nativeQuery = true)
+  ClassCounts countParkedByClass();
+
+  /** Per class, the instant its oldest open row that is not parked became deliverable. */
+  @QueryHints(@QueryHint(name = GAUGE_TIMEOUT_HINT, value = GAUGE_TIMEOUT_MILLIS))
+  @Query(value = OutboxPriorityGaugeSql.OPEN_SINCE, nativeQuery = true)
+  ClassSince findOldestOpenSinceByClass();
+
+  /** Per class, the rows under a live lease whose send is not booked yet. */
+  @QueryHints(@QueryHint(name = GAUGE_TIMEOUT_HINT, value = GAUGE_TIMEOUT_MILLIS))
+  @Query(value = OutboxPriorityGaugeSql.IN_FLIGHT, nativeQuery = true)
+  ClassCounts countInFlightByClass(@Param("now") OffsetDateTime now);
 
   /** The oldest open instant of each lane; {@code null} = no open row in that lane. */
   interface LaneSince {
