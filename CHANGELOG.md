@@ -1,5 +1,67 @@
 # Changelog
 
+## 1.13.0 - 2026-12-25
+
+**For a service that adopts this version: paste the ops OAS fragment again.** It has one new
+property, `priority`, on `OutboxRow` - a string (`HIGH`, `NORMAL`, `LOW`) or null, not required.
+It is an addition to the service's own contract: a MINOR of it. And regenerate a schema snapshot:
+one changeset joins the changelog, `011-outbox-priority`. README "Upgrading to 1.13.0" has the
+steps.
+
+### Added
+
+- **A row can carry a priority class, and the relay can serve the classes with a reserved
+  share.** `OutboxAppend.withPriority(OutboxPriority)` gives a row its class - `HIGH`, `NORMAL` or
+  `LOW`; none is `NORMAL` - stored in the new nullable column `priority` (changeset
+  `011-outbox-priority`: no default, no rewrite, no index) and never changed.
+  **Off by default, and then nothing changes:** with `opentmf.outbox.priority.enabled=false` the
+  relay runs the claim statements of 1.12.0, their text unchanged, and a class is stored and not
+  read. With it `true` the CONCURRENT lane's claim serves `HIGH` first, then `NORMAL`, then `LOW`,
+  and keeps `priority.reserved-share.normal` percent (default 20) of the claimed rows for `NORMAL`
+  and `priority.reserved-share.low` percent (default 10) for `LOW` while they have rows due - over
+  consecutive claims, so a claim with room for one row gives `LOW` every tenth row. No class
+  starves under a standing flood of a more urgent one.
+  **The rows of one ordering key keep their order whatever their classes:** a key is served in the
+  turn of its most urgent due row, and what leaves is the key's first due row - an urgent row
+  brings the earlier rows of its key along and never passes them. The key locks, the re-check
+  across pods and the key's run are unchanged and read no class. Pods with the switch on, pods
+  with it off and pods of 1.12.0 keep every key's order together on one table.
+  **To switch on,** include the new opt-in changelog `db/changelog/opentmf-outbox-priority.sql`
+  after the library's own - four partial indexes over the open CONCURRENT rows, built
+  `CONCURRENTLY` - and set the property; with the switch on and an index missing or invalid the
+  start is refused, naming each. A service that does not switch on includes nothing and pays for
+  no index.
+  **Limits, all in README "Priority classes":** the CONCURRENT lane only - an ORDERED row is sent
+  in `id` order whatever its class (one WARN per pod says so; the library's Kafka publisher is
+  ORDERED unless `opentmf.outbox.kafka.lane=CONCURRENT`); the class orders the claims, so a row
+  already claimed is not overtaken and an urgent row still waits for the hand-off queue and a free
+  slot; the share counts rows, not send time; each pod keeps its own account of the shares; the
+  urgency and the shares hold only in the pods that have the switch on.
+  **Measured** on 5,000,000 relayed rows with 120,000 open: the four indexes built in 11 s and
+  took 9 MB; a row's append, lease and booking wrote 15-30 % more write-ahead log; a claim of 8
+  rows read 418 buffers in under 4 ms (116 without classes). `OutboxPriorityPlanIT` pins the
+  plans, under custom and generic plans and in three states of the statistics, and that no
+  statement of the relay without classes ever reads a class index.
+
+- **Six meters by priority class,** only with the classes on: `opentmf.outbox.priority.pending`,
+  `.parked`, `.in-flight`, `.relay-lag` (gauges), `.relayed` (counter) and `.wait` (timer), each
+  three series by `priority` = `high`, `normal`, `low`. They count the CONCURRENT lane's rows
+  only, each row in its own class; the meters by lane keep their names, tags and values.
+  `relay-lag` by class leaves parked rows out, so it grows only while a class is not served;
+  `wait` is the time from the instant a row became deliverable to the start of the send that
+  relayed it, for rows relayed at their first attempt.
+
+- **The ops row view carries the class:** `OutboxRowView.priority` and the fragment's
+  `OutboxRow.priority`, null for a row without a class - every row an earlier version wrote. The
+  record keeps its constructor of 1.12.0.
+
+### Changed
+
+- `OutboxAppend` has one more component, `priority`, and `OutboxRowView` has one more component,
+  `priority`. Both keep their constructors of 1.12.0, so code that builds them compiles and runs
+  unchanged; code that destructures either record in a pattern names one more component. A test
+  that compares a served row's JSON exactly sees `"priority":null` at its end.
+
 ## 1.12.0 - 2026-11-24
 
 ### Added

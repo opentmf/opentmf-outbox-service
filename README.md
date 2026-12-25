@@ -695,6 +695,11 @@ opentmf:
     claim-pause:             # a pod whose transport is down leaves its rows to others (1.11.0)
       after-failures: 5      # failed sends over a transport in a row that pause it; 0 = never
       max: 1m                # longest wait between two probe rows; a row due longer is taken
+    priority:                # priority classes on the CONCURRENT lane (1.13.0)
+      enabled: false         # false = the relay of 1.12.0; a class is stored and not read
+      reserved-share:
+        normal: 20           # percent of the claimed rows kept for NORMAL while it has rows due
+        low: 10              # percent kept for LOW
     maintenance:             # the bounded bulk operations: prune, unpark by filter
       batch-size: 5000       # rows per batch - each its own short transaction
       time-budget: 10s       # one call stops after this and says more remain
@@ -743,6 +748,9 @@ opentmf:
 | `stamp-trace-context` | `boolean` | `true` | A row appended without a `traceparent` header stores the trace context current at the append (1.12.0; see "Append events"). `false` stores only the headers the caller gives, as up to 1.11.0. |
 | `claim-pause.after-failures` | `int` | `5` | Failed sends over one transport in a row (the publisher says the transport was out of reach), with no success between them, after which this pod leaves that transport's rows to the other pods (1.11.0; see "A pod whose transport is down"). `0` switches the pause off. |
 | `claim-pause.max` | `Duration` | `1m` | While paused, the pod takes one probe row: the first `backoff-base` after the pause, each next one twice as long after the one before, never longer apart than this. A paused transport's row due for longer than this is taken anyway - no pod is sending it. Positive (validated at boot). |
+| `priority.enabled` | `boolean` | `false` | Whether the CONCURRENT lane's claim reads the rows' priority classes (1.13.0; see "Priority classes"). `false` = the claim of 1.12.0, a class stored and ignored. `true` needs the indexes of `db/changelog/opentmf-outbox-priority.sql`: the start is refused without them. The ORDERED lane never reads a class. |
+| `priority.reserved-share.normal` | `int` | `20` | Percent of the claimed rows kept for `NORMAL` while it has rows due, over consecutive claims. 1-99 (validated at boot). |
+| `priority.reserved-share.low` | `int` | `10` | The same for `LOW`. 1-99, and the two together below 100: the rest is `HIGH`'s (validated at boot). |
 | `maintenance.batch-size` | `int`    | `5000`  | Rows per batch of a bulk operation (prune, unpark by filter); each batch is its own transaction, no entity loaded. |
 | `maintenance.time-budget` | `Duration` | `10s` | One bulk call runs batches until none are left or this is spent - it is not one batch per call; the answer says `moreToPrune` / `moreToUnpark` and the caller calls again. Set it below any statement or call limit on the prune's path. |
 | `ops-endpoints`  | `boolean`  | `true`  | `false` removes the library's `/ops` controller entirely. A `@ConditionalOnProperty` key read at boot, not a bound field. |
@@ -759,7 +767,8 @@ per-service metric prefix. Without a `MeterRegistry` bean the relay still works
 daemon thread (`opentmf-outbox-metrics`) refreshes every `metrics-refresh` (default
 15 s, first refresh at start). Each refresh runs four queries, each answering both lanes
 in one statement and each lane served by its own partial index over the OPEN rows; none
-reads the relayed history.
+reads the relayed history. With the priority classes on (1.13.0) it runs four more, one for
+each gauge by class, each over a class index.
 - **Per lane (1.4.0).** `pending`, `in-flight`, `parked` and `relay-lag` carry a `lane`
   tag, `ordered` or `concurrent`: the lane the row was stamped with at append, a row
   written before 1.3.0 counting as `ordered`. Each is two series, so a slow HTTP
@@ -773,6 +782,16 @@ reads the relayed history.
   never a misleading zero.
 - `relay-lag` is computed at read time from the oldest open row's instant, so it keeps
   growing between refreshes.
+- **By priority class (1.13.0), only with `opentmf.outbox.priority.enabled=true`:** six
+  more meters under `opentmf.outbox.priority.*`, each three series by `priority` =
+  `high`, `normal`, `low`, there from the start. **They count the rows of the
+  CONCURRENT lane only** - the lane the classes are read on - so they are never the
+  whole table: the meters by lane stay the whole picture, with their names, tags and
+  values unchanged. Each row counts in its OWN class (none = `normal`), also when a more
+  urgent row of its key pulled it forward. The four gauges are read in the same refresh
+  by four more statements over the class indexes; a failed one fails the refresh as a
+  whole. With the switch off none of these meters exists and none of these statements
+  runs.
 - **Measured** with 1,000,000 relayed rows: idle, each query 0.1–0.9 ms. With 100,000
   rows pending, the pending count reads its index in about 7 ms (it grows with the
   OPEN rows only); the other three stay under 1 ms. Those were the 1.3.0 figures; the
@@ -790,6 +809,12 @@ reads the relayed history.
 | `opentmf.outbox.relay-lag` | gauge by `lane` | Seconds the lane's oldest *released* pending row has been deliverable (a held row is not lagging) |
 | `opentmf.outbox.relay.running` | gauge | 1 while THIS pod's relay runs, else 0 (1.12.0) — read in the pod, no database; 0 while the context is stopped or paused, and after a stop whose restart was refused (an ERROR names the thread of the previous run still running); **alert when it reads 0 in a running service** |
 | `opentmf.outbox.claims.paused` | gauge by `transport` | 1 while THIS pod leaves the transport's rows to the other pods after failed sends in a row, else 0 (1.11.0) — read in the pod, no database; a series per transport from its first pause (`kafka` for the library's Kafka publisher); **alert when it stays 1** on one pod while others relay: that pod cannot reach the transport |
+| `opentmf.outbox.priority.pending` | gauge by `priority` | CONCURRENT rows of the class not yet relayed nor cancelled, parked and in-flight included (1.13.0, classes on) |
+| `opentmf.outbox.priority.parked` | gauge by `priority` | CONCURRENT rows of the class parked (1.13.0, classes on) |
+| `opentmf.outbox.priority.in-flight` | gauge by `priority` | CONCURRENT rows of the class under a live lease, send not booked yet (1.13.0, classes on) |
+| `opentmf.outbox.priority.relay-lag` | gauge by `priority` | Seconds the class's oldest pending CONCURRENT row that is NOT parked has been deliverable (1.13.0, classes on) - **the starvation signal**: it grows while a class is not served. Unlike `relay-lag` by lane it leaves parked rows out, so a parked row never reads as a class that waits |
+| `opentmf.outbox.priority.relayed` | counter by `priority` | CONCURRENT rows of the class relayed (1.13.0, classes on) - the shares as they were served: `rate()` of one class over the sum |
+| `opentmf.outbox.priority.wait` | timer by `priority` | From the instant a CONCURRENT row became deliverable (its hold's end, if later) to the start of the send that relayed it, for rows relayed at their FIRST attempt (1.13.0, classes on) - what the class bought; a row that was sent before is left out, its wait is its backoff's |
 | `opentmf.outbox.relayed`   | counter | Successful relays, tagged by `destination`         |
 | `opentmf.outbox.dropped`   | counter | Rows given up by a publisher's DROP policy, tagged by `destination` (never counted as relayed) |
 | `opentmf.outbox.attempts`  | summary | Delivery attempts a relayed row took               |
@@ -842,7 +867,12 @@ lanes' claim indexes), `005-outbox-gauge-and-prune-indexes` (1.3.0) and
 `009-outbox-key-token` (1.12.0: `key_token`, part of the idempotency key) and
 `010-outbox-aggregate-lookup` (1.12.0: `ix_outbox_aggregate` on
 `(aggregate_type, aggregate_id, id)`, for a service's lookup of an aggregate's
-rows). 004–006, 008 and 010 build their indexes `CONCURRENTLY`.
+rows) and `011-outbox-priority` (1.13.0: `priority`, the row's priority class -
+one nullable column). 004–006, 008 and 010 build their indexes `CONCURRENTLY`.
+
+A second changelog, `db/changelog/opentmf-outbox-priority.sql`, is OPT-IN: the
+four indexes of the priority classes, for a service that switches them on (see
+"Priority classes"). It is included after the one above and never by it.
 
 **Upgrading** needs no consumer change at any step: the included changelog
 applies the missing changesets on the next start (nullable columns only, no
@@ -1077,6 +1107,153 @@ return new OutboxPublisher() {
 - A publisher that wrote to the database inside `publish` (1.1.0's documented
   contract) must move the write into `onBooked`. In `publish` it would now
   commit on its own, or fail for want of a transaction.
+
+### Priority classes (1.13.0)
+
+A row can carry a priority class - `HIGH`, `NORMAL` or `LOW` - given at
+append and never changed afterwards:
+
+```java
+outboxWriter.append(
+    OutboxAppend.of("order", orderId, "order.confirmed.v1", callbackUrl, fact)
+        .withPriority(OutboxPriority.HIGH));
+```
+
+A row without a class is served as `NORMAL`. The class is stored in the
+`priority` column (changeset `011-outbox-priority`: one nullable column, no
+default, no rewrite).
+
+**Nothing changes until you switch it on.** While
+`opentmf.outbox.priority.enabled` is `false` - the default - the relay claims
+with the statements of 1.12.0, their text unchanged, and a class given at
+append is stored and not read. A service can therefore write classes first and
+switch on later.
+
+**Switching on takes two steps:**
+
+1. include the changelog of the class indexes, after the library's own:
+
+   ```xml
+   <include file="db/changelog/opentmf-outbox.sql" relativeToChangelogFile="false"/>
+   <include file="db/changelog/opentmf-outbox-priority.sql" relativeToChangelogFile="false"/>
+   ```
+
+   It builds four partial indexes over the open rows of the CONCURRENT lane,
+   `CONCURRENTLY`: `ix_outbox_priority_keyed`, `ix_outbox_priority_unkeyed`
+   (the claim), `ix_outbox_priority_since` and `ix_outbox_priority_parked`
+   (the gauges by class). A service that never switches the classes on never
+   includes it and pays for none of them.
+2. set `opentmf.outbox.priority.enabled: true`.
+
+With the switch on and an index missing or invalid, the start is refused with
+one error that names each such index and the changelog. Without the indexes
+every claim would read the whole backlog.
+
+**What the relay does then, on the CONCURRENT lane:**
+
+- A claim fills its room with `HIGH` rows first, then `NORMAL`, then `LOW`.
+- **A reserved share keeps the two lower classes moving.** While `NORMAL` has
+  rows due, `reserved-share.normal` percent of the rows claimed are its own
+  (default 20); `reserved-share.low` percent are `LOW`'s (default 10). The
+  share is kept over consecutive claims, not inside each one: a claim with room
+  for one row gives `LOW` every tenth row. A share a class does not use goes to
+  the others. Under a standing flood of `HIGH` rows, `NORMAL` and `LOW` rows
+  still leave at their shares; without `HIGH` rows, `NORMAL` takes what `LOW`
+  is not owed.
+- Inside a class nothing changes: its keys take turns round-robin (each class
+  keeps its own cursor), its rows without a key go in `id` order.
+
+**The class never reorders the rows of one ordering key.** It decides which
+KEY is served next, never which row of a key. A key is served in the turn of
+its most urgent due row, and what leaves is the key's FIRST due row, whatever
+that row's own class. An urgent row therefore pulls the earlier rows of its key
+forward with it; it never passes them. Everything that guards a key's order -
+one row of a key in flight at a time, in one pod and across pods, the key's
+run - is as before and reads no class. When the rows of one key carry several
+classes, the lower rows in front of an urgent one leave in the urgent class's
+turn and do not count against their own class's share.
+
+**What the classes do not do** - read this before relying on them:
+
+- **CONCURRENT lane only.** An ORDERED row is sent in `id` order whatever its
+  class; the class is stored and ignored. The library's Kafka publisher rides
+  ORDERED unless `opentmf.outbox.kafka.lane=CONCURRENT`. The first row with a
+  class that is stamped ORDERED while the switch is on logs one WARN per pod.
+- **A claimed row is not overtaken.** The class orders the CLAIMS. A row
+  already claimed - in the hand-off queue or in a slot - keeps its place, and
+  one claim hands its rows over most urgent first. An urgent row appended now
+  waits for the queue ahead of it (as deep as the slots start within about a
+  second) and for a free slot. More slots (`concurrent.max-in-flight`) shorten
+  that wait; the class cannot.
+- **The share counts rows, not time.** A `LOW` row to a slow receiver holds its
+  slot for as long as its send takes.
+- **Each pod keeps its own account of the shares**, in memory. A restarted pod
+  starts it again; over many claims the shares hold per pod and so for all.
+- **Pods may differ while you roll out.** A pod with the switch off, and a pod
+  of an earlier version, claim by key round-robin whatever the classes. Every
+  key's order holds across such pods (the invariants suite runs a pod with the
+  classes on, one with them off and one of the previous release on one table);
+  the urgency and the shares hold only in the pods that have the switch on.
+- **Many keys with rows of two classes cost the lower class a walk.** Such a
+  key belongs to its more urgent class, so the lower class steps over it. One
+  claim steps over at most `max(200, 4 x room)` keys per class and goes on from
+  there at once in the next claim, so a lower class's key behind tens of
+  thousands of such keys is reached after some claims, not in the first.
+- A row that backs off, is held (`releaseAt`) or parked is not due, exactly as
+  before; the claim pause of a transport that is down works as before and
+  reads no class.
+- A value in the column that the library does not know - written by hand, or
+  by a later version - is served as `NORMAL`.
+- With the switch on, the claim is one statement that PostgreSQL plans once per
+  connection and then reuses (its plan cache). A pool or proxy that keeps no
+  server-side prepared statements (pgjdbc `prepareThreshold=0`, a
+  transaction-pooling proxy) plans it for every claim - 12-13 ms each on the
+  table measured below, against 7 ms for the claim without classes.
+- **A class none of whose keys can be served** - tens of thousands of keys all
+  backing off against a receiver that is down, say - is walked once round per
+  claim cycle, in steps of `max(200, 4 x room)` keys, one statement a step. The
+  claim without classes does the same order of work there in one statement.
+- **Both claims first read the keys in flight** - the rows under a lease: as
+  many as the pods' slots and hand-off queues hold, some hundreds. With 50,000
+  rows under a lease, forced for the measurement, the class claim read 20,000
+  buffers and took 0.7 s; the claim without classes reads them the same way.
+
+**What it costs - measured** on a table of 5,000,000 relayed rows of seven
+days with 120,000 CONCURRENT rows open (10,000 keys of ten rows and 20,000
+rows without a key, in three classes), PostgreSQL 18.1, on a busy developer
+machine - compare each pair, not the absolute values:
+
+- **The four indexes** were built in 11 s together (3.3, 2.9, 2.9 and 1.9 s;
+  each build reads the whole table) and took 9 MB. The start that first
+  includes the changelog lasts that long.
+- **A row's life** - the append, the lease stamp and the booking, three
+  transactions - wrote 1.9-2.1 kB of write-ahead log without the class indexes
+  and 2.3-2.6 kB with them (15-30 % more): the row enters two of them at its
+  append and again at its lease. Its time, 1.1-1.6 ms a transaction without
+  and 1.3-1.6 ms with, stayed inside that machine's run-to-run spread.
+- **A claim of 8 rows** read 418 buffers in 3.4-3.8 ms, a claim of 100 rows
+  5,227 buffers in 13-15 ms. The claim without classes read 116 and 1,361
+  buffers in 1.1-1.4 and 2.9-3.1 ms - and was planned for every claim (7 ms
+  there), which the class claim is not once its plan is cached. The class
+  claim reads more because each of the three classes looks for a full claim
+  of its own before the rows are picked.
+- **Between two vacuums** both claims read the index entries of rows relayed
+  since. After 109,000 rows relayed with autovacuum switched off for the
+  measurement, the claim of 8 read 2,503 buffers in 18 ms (without classes:
+  521 in 4.6 ms); after a vacuum both were back at the figures above. A table
+  with a long relayed history reaches autovacuum's default threshold (a fifth
+  of the table) rarely - as for the claim without classes, a lower
+  `autovacuum_vacuum_scale_factor` on the `outbox` table keeps the claims
+  cheap.
+- **The claim is never compiled by PostgreSQL's JIT**: its estimated cost
+  stays far below `jit_above_cost` whatever the table's size (6,000-22,000
+  measured, against the default 100,000).
+
+The meters by class are in "Metrics"; `OutboxPriorityPlanIT` pins the plans of
+the claim and of the gauges by class - and that no statement of the relay
+without classes ever reads a class index - under custom and generic plans, on
+fresh statistics, on statistics taken while nothing was open and on a table
+never analysed.
 
 ### Named HTTP clients (`OutboxClientProfileResolver`)
 
@@ -1543,6 +1720,59 @@ The library is self-contained for consumer testing — no test-jar needed:
   `ProfileAdapterKafkaOrderIT`) plus the crash-window, SKIP LOCKED contention,
   lease, lane, backlog and onboarding ITs — the contracts above are pinned there, so a consumer gap
   is a red library build, not a discovery after the cut.
+
+### Upgrading to 1.13.0
+
+Nothing changes in the relay until a service switches the priority classes on.
+Three things to do, the third only for a service that wants the classes.
+
+**First: re-paste the ops OAS fragment.** A service that publishes the ops
+routes pastes `META-INF/openapi/opentmf-outbox-ops.oas.yaml` into its own OAS
+(see "OAS fragment"); take this version's text verbatim. It changes in 1.13.0:
+- `info.version`;
+- **one new property of `OutboxRow`: `priority`** - a string, `HIGH`, `NORMAL`
+  or `LOW`, or null; not required. The three lists and the inspect serve it on
+  every row, null for a row without a class, which is every row an earlier
+  version wrote. It is an addition to the service's own contract: a MINOR of
+  it.
+
+A service whose tests compare its served OAS with the fragment goes red until
+it re-pastes. A service without such a test serves a property its contract
+does not declare. A test that compares a served row's JSON exactly sees
+`"priority":null` at the end of it.
+
+**Second: regenerate a schema snapshot.** One changeset joins the library's
+changelog: `011-outbox-priority` (a column, `priority varchar(16)`, nullable,
+no default, no index). A service that keeps a copy of its schema, or a list of
+the changesets it expects, regenerates or extends it. A service that includes
+the changelog by reference gets the column at its next start. A service that
+runs the changelog out of band applies the one statement before the first
+1.13.0 pod starts - the start is refused without the column, naming the
+statement:
+
+```sql
+alter table outbox add column if not exists priority varchar(16);
+```
+
+Pods of 1.12.0 keep working on the table with the column: they neither read
+nor write it, so the column goes first and the pods roll after it.
+
+**Third, only to use the classes:** give rows a class at append
+(`OutboxAppend.withPriority`), include
+`db/changelog/opentmf-outbox-priority.sql` and set
+`opentmf.outbox.priority.enabled: true` - "Priority classes" has the steps,
+what the relay does then and what it does not. The indexes are built
+`CONCURRENTLY` at the start that first includes the file, and that start lasts
+as long as the build: with millions of OPEN rows give the start-up probe the
+time or apply the file's statements out of band first, outside a transaction.
+The indexes hold open CONCURRENT rows only, so they stay small; their build
+still reads the whole table, as every index build does.
+
+API: `OutboxAppend` has one more component, `priority`, and keeps its
+nine-argument constructor; `OutboxRowView` has one more component, `priority`,
+and keeps its nineteen-argument constructor. Code that builds either with the
+old arguments compiles and runs unchanged; code that DESTRUCTURES either record
+in a pattern names one more component.
 
 ### Upgrading to 1.12.0
 
