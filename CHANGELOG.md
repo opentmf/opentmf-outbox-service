@@ -62,6 +62,18 @@ steps.
   unchanged; code that destructures either record in a pattern names one more component. A test
   that compares a served row's JSON exactly sees `"priority":null` at its end.
 
+- **A record too large for Kafka is parked at its first attempt, with its size.** The library's
+  Kafka publisher now answers Kafka's `RecordTooLargeException` - the producer's, against its
+  `max.request.size`, or the broker's, against the topic's `max.message.bytes` - with a
+  `TerminalOutboxException`: the row reaches its exhaustion outcome at that attempt (parked, by
+  default), and its `last_error` names the record's size - key, value and headers in bytes,
+  computed from the record - the producer's `max.request.size`, and Kafka's own words. Sizes and
+  names only: never the payload, the key or a header's value. Up to 1.12.0 the row was retried
+  through its whole budget (ten attempts, about half an hour with the defaults) and parked with
+  `KafkaException: Send failed`; no retry could have made the record fit. Every other failure
+  keeps its retry path. A publisher of the service's own is not touched. README "A record too
+  large for Kafka".
+
 ## 1.12.0 - 2026-11-24
 
 ### Added

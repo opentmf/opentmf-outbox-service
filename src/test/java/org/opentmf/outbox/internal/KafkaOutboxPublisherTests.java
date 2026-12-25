@@ -22,10 +22,13 @@ import org.apache.kafka.common.errors.TopicAuthorizationException;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.opentmf.outbox.OutboxEvent;
+import org.opentmf.outbox.OutboxHeaders;
 import org.opentmf.outbox.OutboxProperties;
 import org.opentmf.outbox.OutboxProperties.KafkaOrderingKey;
 import org.opentmf.outbox.OutboxPublisher.Lane;
+import org.opentmf.outbox.TerminalOutboxException;
 import org.springframework.kafka.KafkaException;
+import org.springframework.kafka.core.KafkaProducerException;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.kafka.core.ProducerFactory;
 import org.springframework.kafka.support.SendResult;
@@ -299,5 +302,131 @@ class KafkaOutboxPublisherTests {
             publisher.transportDown(
                 event, new KafkaException("x", new TopicAuthorizationException("topic"))))
         .isFalse();
+  }
+
+  // ------------------------------------------- a record too large for Kafka (1.13.0)
+
+  private static final String PRODUCER_SAID =
+      "The message is 2000087 bytes when serialized which is larger than 1048576, which is the"
+          + " value of the max.request.size configuration.";
+
+  private static final String BROKER_SAID =
+      "The request included a message larger than the max message size the server will accept.";
+
+  /** The bytes of the three headers the relay stamps on {@link #event}'s record. */
+  private static int relayHeaderBytes() {
+    return (OutboxHeaders.IDEMPOTENCY_KEY
+            + "svc:outbox:7"
+            + OutboxHeaders.EVENT_TYPE
+            + "e.v1"
+            + OutboxHeaders.PRODUCER
+            + "svc")
+        .length();
+  }
+
+  /**
+   * The PRODUCER refuses the record against its own {@code max.request.size}: the template throws
+   * at once. No retry can make it fit, so the failure is terminal - the row parks at this attempt
+   * - and its text names the record's size, part by part, and the limit. Up to 1.12.0 it was an
+   * ordinary failure: retried through the whole budget, parked with "Send failed".
+   */
+  @Test
+  @SuppressWarnings("unchecked")
+  void aRecordTheProducerRefusesAsTooLarge_isTerminal_andNamesItsSizeAndTheLimit() {
+    when(template.isTransactional()).thenReturn(false);
+    KafkaException refused =
+        new KafkaException("Send failed", new RecordTooLargeException(PRODUCER_SAID));
+    when(template.send(any(ProducerRecord.class))).thenThrow(refused);
+    OutboxEvent event = event("topic", null);
+    event.setPayload("{\"text\":\"" + "é".repeat(1_000) + "\"}");
+
+    assertThatExceptionOfType(TerminalOutboxException.class)
+        .isThrownBy(() -> publisher.publish(event))
+        .withCause(refused)
+        .withMessage(
+            "Outbox row 7 is too large for Kafka topic topic and is not retried: key 5 bytes,"
+                + " value 2011 bytes, 3 headers "
+                + relayHeaderBytes()
+                + " bytes; the producer's max.request.size is 1048576, the topic's"
+                + " max.message.bytes is the broker's. RecordTooLargeException: "
+                + PRODUCER_SAID);
+  }
+
+  /**
+   * The BROKER refuses it against the topic's {@code max.message.bytes}: the failure arrives with
+   * the acknowledgement and names no size - the text still does, computed from the record, the
+   * stored headers counted with the relay's. The producer's limit is the consumer's own setting.
+   */
+  @Test
+  @SuppressWarnings("unchecked")
+  void aRecordTheBrokerRefusesAsTooLarge_isTerminal_andItsSizeIsComputedFromTheRecord() {
+    KafkaTemplate<Object, Object> limited =
+        producedWith(Map.of(ProducerConfig.MAX_REQUEST_SIZE_CONFIG, "5000000"));
+    KafkaOutboxPublisher limitedPublisher =
+        new KafkaOutboxPublisher(limited, new OutboxProperties(), new ObjectMapper(), "svc");
+    when(limited.isTransactional()).thenReturn(false);
+    CompletableFuture<SendResult<Object, Object>> refused = new CompletableFuture<>();
+    refused.completeExceptionally(
+        new KafkaProducerException(
+            new ProducerRecord<>("topic", "k", "v"),
+            "Failed to send",
+            new RecordTooLargeException(BROKER_SAID)));
+    when(limited.send(any(ProducerRecord.class))).thenReturn(refused);
+    OutboxEvent event = event("topic", "{\"x-custom\":\"kept\"}");
+
+    assertThatExceptionOfType(TerminalOutboxException.class)
+        .isThrownBy(() -> limitedPublisher.publish(event))
+        .withMessageContaining("key 5 bytes, value 2 bytes, 4 headers ")
+        .withMessageContaining(
+            "4 headers " + (relayHeaderBytes() + "x-customkept".length()) + " bytes")
+        .withMessageContaining("the producer's max.request.size is 5000000")
+        .withMessageEndingWith("RecordTooLargeException: " + BROKER_SAID);
+  }
+
+  /** A transactional producer says it at the commit: the same terminal failure. */
+  @Test
+  @SuppressWarnings("unchecked")
+  void aTransactionalSendOfARecordTooLarge_isTerminalToo() {
+    when(template.isTransactional()).thenReturn(true);
+    when(template.executeInTransaction(any()))
+        .thenThrow(
+            new KafkaException(
+                "Cannot execute transactional method because we are in an error state",
+                new RecordTooLargeException(PRODUCER_SAID)));
+
+    assertThatExceptionOfType(TerminalOutboxException.class)
+        .isThrownBy(() -> publisher.publish(event("topic", null)))
+        .withMessageContaining("too large for Kafka topic topic")
+        .withMessageContaining("value 2 bytes");
+  }
+
+  /** The text carries sizes and names only: never the payload, a stored header's value, the key. */
+  @Test
+  @SuppressWarnings("unchecked")
+  void theTextOfARecordTooLarge_carriesNoPayload_noHeaderValue_noKey() {
+    when(template.isTransactional()).thenReturn(false);
+    when(template.send(any(ProducerRecord.class)))
+        .thenThrow(new KafkaException("Send failed", new RecordTooLargeException(BROKER_SAID)));
+    OutboxEvent event = event("topic", "{\"x-custom\":\"header-secret\"}");
+    event.setPayload("{\"text\":\"payload-secret\"}");
+
+    assertThatExceptionOfType(TerminalOutboxException.class)
+        .isThrownBy(() -> publisher.publish(event))
+        .satisfies(
+            ex ->
+                assertThat(ex.getMessage())
+                    .doesNotContain("payload-secret", "header-secret", "agg-1", "x-custom"));
+  }
+
+  /** Every other refusal of a record keeps its retry path: it is no terminal failure. */
+  @Test
+  @SuppressWarnings("unchecked")
+  void anotherRefusalOfTheRecord_isRetriedAsBefore() {
+    when(template.isTransactional()).thenReturn(false);
+    KafkaException refused =
+        new KafkaException("Send failed", new TopicAuthorizationException("topic"));
+    when(template.send(any(ProducerRecord.class))).thenThrow(refused);
+
+    assertThat(catchThrowable(() -> publisher.publish(event("topic", null)))).isSameAs(refused);
   }
 }

@@ -1008,6 +1008,35 @@ the exhaustion outcome (the destination said retrying is pointless); any other
 + the `dropped` counter — no relayed listener fires and `relayed` is not
 incremented.
 
+#### A record too large for Kafka (1.13.0)
+
+The library's Kafka publisher throws `TerminalOutboxException` for one failure of its own: a
+record Kafka refuses as too large - the producer against its `max.request.size`, or the broker
+against the topic's `max.message.bytes`. No retry makes the record fit, so the row reaches its
+exhaustion outcome (parked, by default) at that first attempt, and its `last_error` says how
+large the record is and what the producer's limit is:
+
+```
+TerminalOutboxException: Outbox row 4711 is too large for Kafka topic comm.delivery.v1 and is
+not retried: key 36 bytes, value 2000011 bytes, 3 headers 87 bytes; the producer's
+max.request.size is 1048576, the topic's max.message.bytes is the broker's.
+RecordTooLargeException: The message is 2000222 bytes when serialized which is larger than
+1048576, which is the value of the max.request.size configuration.
+```
+
+(one line in the row; wrapped here.) The sizes are computed from the record as UTF-8 - what a
+string serializer writes; the text carries sizes and names only, never the payload, the key or
+a header's value. The producer's limit is the one this pod knows: the topic's own limit is the
+broker's, and when the broker is the one that refuses, Kafka's words at the end name no figure.
+Up to 1.12.0 such a row was retried through its whole budget - ten attempts, about half an hour
+with the defaults - and parked with `KafkaException: Send failed`.
+
+Unparking the row sends the same record again: raise the limit that refused first, or cancel the
+row. A service with an `OutboxFailureText` bean gives the stored text itself, as for every
+failure; the failure it is handed is the `TerminalOutboxException`, its cause chain ends in
+Kafka's `RecordTooLargeException`. This is the second line of defence - a service that can
+produce a large payload measures it before it appends.
+
 #### A pod whose transport is down (1.11.0)
 
 A pod that cannot reach its transport - its Kafka broker out of reach from that pod while
@@ -1028,11 +1057,12 @@ marks the pause and the resume; `opentmf.outbox.claims.paused{transport}` reads 
 
 - **Who names a transport.** The library's Kafka publisher names `kafka`, and counts a failure
   as the transport's when the producer gave up waiting (metadata, delivery, acknowledgement)
-  or met another retriable error; a record the cluster refused (too large, an unauthorised
-  topic) is the record's. Its HTTP publisher names none: a receiver that is down is down for
-  every pod, and pausing would hold back every other receiver's rows (a lane-wide pause let
-  354 of 1,000 healthy rows through in a minute beside one dead subscriber; without, all
-  1,000). A consumer publisher names one only where a failure can be one pod's.
+  or met another retriable error; a record the cluster refused (an unauthorised topic) is the
+  record's, and one refused as too large is terminal (above). Its HTTP publisher names none:
+  a receiver that is down is down for every pod, and pausing would hold back every other
+  receiver's rows (a lane-wide pause let 354 of 1,000 healthy rows through in a minute beside
+  one dead subscriber; without, all 1,000). A consumer publisher names one only where a failure
+  can be one pod's.
 - **A send that outran its bound counts (1.12.0).** The send heartbeat interrupts a send
   still running at its bound (the larger of its lease and its send timeout); that failure
   counts towards the pause whatever the publisher makes of the interrupt - the transport did
