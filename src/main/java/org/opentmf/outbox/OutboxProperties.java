@@ -3,6 +3,8 @@ package org.opentmf.outbox;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.AssertTrue;
 import jakarta.validation.constraints.DecimalMin;
+import jakarta.validation.constraints.Max;
+import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Null;
 import jakarta.validation.constraints.Positive;
@@ -128,6 +130,9 @@ public class OutboxProperties {
 
   /** The /ops surface's row views ({@code opentmf.outbox.ops.*}, 1.12.0). */
   @Valid private final Ops ops = new Ops();
+
+  /** The priority classes of the CONCURRENT lane ({@code opentmf.outbox.priority.*}, 1.13.0). */
+  @Valid private final Priority priority = new Priority();
 
   /**
    * The longest a CONCURRENT send of the library's default lease runs before it is presumed hung:
@@ -389,6 +394,56 @@ public class OutboxProperties {
     AGGREGATE_ID,
     /** None - every row independent, no order promised. */
     NONE
+  }
+
+  /**
+   * The priority classes (1.13.0, {@link OutboxPriority}): the CONCURRENT lane's claim serves
+   * HIGH, then NORMAL, then LOW, and keeps a reserved share of the claimed rows for each of the
+   * two lower classes.
+   */
+  @Getter
+  @Setter
+  public static class Priority {
+
+    /**
+     * Whether the CONCURRENT lane's claim reads the rows' classes. {@code false} (the default):
+     * the relay claims exactly as up to 1.12.0, and a class given at append is stored and ignored
+     * - so a service can write classes first and switch on later. {@code true} needs the indexes
+     * of {@code db/changelog/opentmf-outbox-priority.sql}; the start is refused without them.
+     */
+    private boolean enabled;
+
+    /** The reserved shares ({@code opentmf.outbox.priority.reserved-share.*}). */
+    @Valid private final ReservedShare reservedShare = new ReservedShare();
+
+    /**
+     * The part of the claimed rows kept for each lower class while it has rows due, in percent -
+     * over consecutive claims, not inside each one: a claim with room for one row gives a class
+     * of 10 percent every tenth row. Room a class does not use goes to the others.
+     */
+    @Getter
+    @Setter
+    public static class ReservedShare {
+
+      /** Percent of the claimed rows kept for {@link OutboxPriority#NORMAL}. Default 20. */
+      @Min(1)
+      @Max(99)
+      private int normal = 20;
+
+      /** Percent of the claimed rows kept for {@link OutboxPriority#LOW}. Default 10. */
+      @Min(1)
+      @Max(99)
+      private int low = 10;
+
+      /** The two shares leave room for the highest class. */
+      @AssertTrue(
+          message =
+              "opentmf.outbox.priority.reserved-share.normal + .low must be below 100: the rest"
+                  + " is the highest class's")
+      public boolean isBelowTheWhole() {
+        return normal + low < 100;
+      }
+    }
   }
 
   /** The CONCURRENT lane's settings. */

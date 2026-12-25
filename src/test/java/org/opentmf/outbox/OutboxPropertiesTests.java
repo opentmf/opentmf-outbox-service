@@ -165,4 +165,44 @@ class OutboxPropertiesTests {
     noTimeout.setSendTimeout(null);
     assertThat(noTimeout.isOrderedLeaseLongerThanSendTimeout()).isTrue();
   }
+
+  /** The priority classes are off, and their shares leave the highest class most of a claim. */
+  @Test
+  void thePriorityClasses_areOffByDefault_withSharesOfTwentyAndTenPercent() {
+    OutboxProperties properties = new OutboxProperties();
+
+    assertThat(properties.getPriority().isEnabled()).isFalse();
+    assertThat(properties.getPriority().getReservedShare().getNormal()).isEqualTo(20);
+    assertThat(properties.getPriority().getReservedShare().getLow()).isEqualTo(10);
+    assertThat(VALIDATOR.validate(properties)).isEmpty();
+  }
+
+  @Test
+  void reservedSharesThatLeaveTheHighestClassNothing_areRefused() {
+    OutboxProperties properties = new OutboxProperties();
+    properties.getPriority().getReservedShare().setNormal(60);
+    properties.getPriority().getReservedShare().setLow(40);
+
+    assertThat(VALIDATOR.validate(properties))
+        .singleElement()
+        .satisfies(
+            violation ->
+                assertThat(violation.getMessage())
+                    .contains("opentmf.outbox.priority.reserved-share.normal", "below 100"));
+
+    properties.getPriority().getReservedShare().setLow(39);
+    assertThat(VALIDATOR.validate(properties)).as("99 in all leaves one percent").isEmpty();
+  }
+
+  /** A share of nothing would let its class starve, which the shares exist to prevent. */
+  @Test
+  void aReservedShareOfZero_orOfTheWhole_isRefused() {
+    OutboxProperties properties = new OutboxProperties();
+    properties.getPriority().getReservedShare().setLow(0);
+    assertThat(VALIDATOR.validate(properties)).hasSize(1);
+
+    properties.getPriority().getReservedShare().setLow(10);
+    properties.getPriority().getReservedShare().setNormal(100);
+    assertThat(VALIDATOR.validate(properties)).hasSize(2); // above 99, and no room left
+  }
 }

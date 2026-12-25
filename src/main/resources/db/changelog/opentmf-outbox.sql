@@ -282,3 +282,15 @@ create index concurrently ix_outbox_aggregate on outbox (aggregate_type, aggrega
 
 comment on index ix_outbox_aggregate is 'A service''s lookup of an aggregate''s rows: newest first, optionally above an id (1.11.1).';
 --rollback drop index concurrently if exists ix_outbox_aggregate;
+
+--changeset opentmf-outbox:011-outbox-priority
+-- 1.13.0: priority - the row's priority class (HIGH, NORMAL, LOW), given at append and frozen.
+-- Null = none given: the row is served as NORMAL, and so is any value the library does not know.
+-- The relay reads it only on the CONCURRENT lane and only while opentmf.outbox.priority.enabled
+-- is true; otherwise it is stored and ignored. ONE statement, nullable, NO default: no table
+-- rewrite (as 009). No index here: the indexes of the priority claim are opt-in, in
+-- db/changelog/opentmf-outbox-priority.sql, for a service that switches the classes on.
+alter table outbox add column if not exists priority varchar(16);
+
+comment on column outbox.priority is 'The row''s priority class, frozen at append (1.13.0): HIGH, NORMAL or LOW; null or any other value is served as NORMAL. Read by the CONCURRENT claim only while opentmf.outbox.priority.enabled is true.';
+--rollback alter table outbox drop column if exists priority;

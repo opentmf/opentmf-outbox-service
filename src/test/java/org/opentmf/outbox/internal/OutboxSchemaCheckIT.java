@@ -47,20 +47,26 @@ class OutboxSchemaCheckIT {
 
   private static final String LIBRARY_CHANGELOG = "db/changelog/opentmf-outbox.sql";
   private static final String RELEASED_1_11_0 = "db/changelog-1.11.0/opentmf-outbox.sql";
+  private static final String RELEASED_1_12_0 = "db/changelog-1.12.0/opentmf-outbox.sql";
   private static final AtomicInteger DATABASES = new AtomicInteger();
 
   private String url;
 
-  /** A fresh database at the 1.11.0 schema: changesets 001-008, no key_token. */
+  /** A fresh database at the 1.11.0 schema: changesets 001-008, no key_token, no priority. */
   @BeforeEach
   void a1110Database() throws Exception {
+    url = aDatabaseAt(RELEASED_1_11_0);
+  }
+
+  /** A fresh database the released changelog {@code released} migrated; its JDBC URL. */
+  private String aDatabaseAt(String released) throws Exception {
     String name = "schema" + DATABASES.incrementAndGet();
     sql(postgres.getJdbcUrl(), "create database " + name);
-    url = postgres.getJdbcUrl().replaceAll("/[^/?]+(\\?|$)", "/" + name + "$1");
-    Path root = Files.createTempDirectory("outbox-1110");
+    String url = postgres.getJdbcUrl().replaceAll("/[^/?]+(\\?|$)", "/" + name + "$1");
+    Path root = Files.createTempDirectory("outbox-released");
     Path file = root.resolve(LIBRARY_CHANGELOG);
     Files.createDirectories(file.getParent());
-    try (var in = getClass().getClassLoader().getResourceAsStream(RELEASED_1_11_0)) {
+    try (var in = getClass().getClassLoader().getResourceAsStream(released)) {
       Files.copy(in, file);
     }
     CommandScope update =
@@ -70,6 +76,7 @@ class OutboxSchemaCheckIT {
             .addArgumentValue("password", postgres.getPassword())
             .addArgumentValue("changelogFile", LIBRARY_CHANGELOG);
     Scope.child(Scope.Attr.resourceAccessor, new DirectoryResourceAccessor(root), update::execute);
+    return url;
   }
 
   private ConfigurableApplicationContext start(boolean liquibase, String ddlAuto) {
@@ -111,7 +118,46 @@ class OutboxSchemaCheckIT {
         .isNotNull()
         .hasMessageContaining("The outbox table has no column key_token")
         .hasMessageContaining("opentmf-outbox changeset " + OutboxSchemaCheck.CHANGESET)
-        .hasMessageContaining(OutboxSchemaCheck.STATEMENT);
+        .hasMessageContaining(OutboxSchemaCheck.STATEMENT)
+        // 1.13.0: the other missing changeset is named in the same error, not at the next start
+        .hasMessageContaining("Missing as well: column priority")
+        .hasMessageContaining(OutboxSchemaCheck.PRIORITY_CHANGESET)
+        .hasMessageContaining(OutboxSchemaCheck.PRIORITY_STATEMENT);
+  }
+
+  /**
+   * A database at the 1.12.0 schema (changesets 001-010), its changelog run out of band: this
+   * version is refused at start naming 011 and its statement - and 011 alone.
+   */
+  @Test
+  void a1120Database_theChangelogRunOutOfBand_refusesTheStart_naming011() throws Exception {
+    url = aDatabaseAt(RELEASED_1_12_0);
+
+    Throwable failure = catchThrowable(() -> start(false, "validate").close());
+
+    assertThat(failure).as("the start is refused").isNotNull();
+    Throwable cause = failure;
+    while (cause != null && !(cause instanceof IllegalStateException)) {
+      cause = cause.getCause();
+    }
+    assertThat(cause)
+        .as("the library's error is in the cause chain")
+        .isNotNull()
+        .hasMessageContaining("The outbox table has no column priority")
+        .hasMessageContaining("opentmf-outbox changeset " + OutboxSchemaCheck.PRIORITY_CHANGESET)
+        .hasMessageContaining(OutboxSchemaCheck.PRIORITY_STATEMENT)
+        .hasMessageNotContaining("key_token");
+  }
+
+  /** A 1.12.0 service that includes the changelog by reference changes nothing but the version. */
+  @Test
+  void a1120Database_theChangelogIncludedByReference_startsWithNothingToDo() throws Exception {
+    url = aDatabaseAt(RELEASED_1_12_0);
+
+    try (ConfigurableApplicationContext context = start(true, "validate")) {
+      assertThat(context.isRunning()).isTrue();
+    }
+    sql(url, "select priority from outbox limit 0");
   }
 
   @Test
@@ -164,10 +210,10 @@ class OutboxSchemaCheckIT {
     }
   }
 
-  /** The statement the error names is the one a deployment applies; then the start goes on. */
+  /** The statements the error names are the ones a deployment applies; then the start goes on. */
   @Test
   void theNamedStatementApplied_theStartGoesOn() throws SQLException {
-    sql(url, OutboxSchemaCheck.STATEMENT);
+    sql(url, OutboxSchemaCheck.STATEMENT, OutboxSchemaCheck.PRIORITY_STATEMENT);
     try (ConfigurableApplicationContext context = start(false, "validate")) {
       assertThat(context.isRunning()).isTrue();
     }
