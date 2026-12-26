@@ -92,7 +92,7 @@ final class OutboxPriorityTurns {
   private final boolean[] beenRound = new boolean[LOW + 1];
 
   private boolean sweeping;
-  private int sweeps;
+  private int repeatedClaims;
 
   OutboxPriorityTurns(OutboxProperties.Priority.ReservedShare reserved) {
     share[NORMAL] = reserved.getNormal();
@@ -162,10 +162,10 @@ final class OutboxPriorityTurns {
       moveId(walk, mine, unseen, reached.id[walk]);
     }
     if (!sweeping) {
-      sweeps = 0;
+      repeatedClaims = 0;
       Arrays.fill(beenRound, false);
-    } else if (++sweeps >= SWEEPS) {
-      sweeps = 0;
+    } else if (++repeatedClaims >= SWEEPS) {
+      repeatedClaims = 0;
       sweeping = false; // the pass ends here; the rounds go on in the next one
     }
   }
