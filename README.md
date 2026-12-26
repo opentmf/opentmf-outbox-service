@@ -1279,6 +1279,41 @@ With the switch on and an index missing or invalid, the start is refused with
 one error that names each such index and the changelog. Without the indexes
 every claim would read the whole backlog.
 
+**On a large table, without a build at a start.** The first start that includes
+the changelog lasts as long as the build, and a start-up probe that ends sooner
+kills the pod in the middle of it. A service that cannot give it the time
+builds the indexes itself, while it runs - a supported way:
+
+1. Roll 1.13.0 with the classes off and WITHOUT the second changelog. The
+   library's own changelog adds the column the indexes read.
+2. Run these four statements, one by one and outside a transaction (`psql`
+   does; a migration tool may open one). They take no lock that stops the
+   appends or the relay:
+
+   ```sql
+   create index concurrently ix_outbox_priority_keyed on outbox ((case priority when 'HIGH' then 1 when 'LOW' then 3 else 2 end), ordering_key, id) include (priority) where lane = 'CONCURRENT' and ordering_key is not null and coalesce(parked_on, cancelled_on, relayed_on) is null;
+   create index concurrently ix_outbox_priority_unkeyed on outbox ((case priority when 'HIGH' then 1 when 'LOW' then 3 else 2 end), id) include (priority) where lane = 'CONCURRENT' and ordering_key is null and coalesce(parked_on, cancelled_on, relayed_on) is null;
+   create index concurrently ix_outbox_priority_since on outbox ((case priority when 'HIGH' then 1 when 'LOW' then 3 else 2 end), (greatest(created_on, coalesce(release_at, created_on)))) where lane = 'CONCURRENT' and coalesce(cancelled_on, parked_on, relayed_on) is null;
+   create index concurrently ix_outbox_priority_parked on outbox (priority) where lane = 'CONCURRENT' and parked_on is not null and relayed_on is null and cancelled_on is null;
+   ```
+
+   One that fails leaves an INVALID index of its name: `drop index concurrently`
+   it and run the statement again.
+3. Set `opentmf.outbox.priority.enabled: true` at a later start. The check at
+   the start asks for the four names, valid - not for who built them.
+
+The second changelog may be included at that start, later, or never: over four
+valid indexes of these names its changeset is marked ran and touches none.
+Include it once they are there, so that a new database gets them too. While one
+is missing or invalid, it drops and builds all four.
+
+**An index of the right name with another definition is yours to correct.** The
+start goes on, because no order and no row depends on it - but a claim may read
+the whole backlog. One WARN names the index, what was found and what the
+changelog builds. It compares the columns in order, uniqueness and whether the
+index is partial; it does not read inside an expression or a condition, so copy
+the statements as they are.
+
 **What the relay does then, on the CONCURRENT lane:**
 
 - A claim fills its room with `HIGH` rows first, then `NORMAL`, then `LOW`.
@@ -1903,8 +1938,21 @@ runs the changelog out of band applies the one statement before the first
 statement:
 
 ```sql
+begin;
+set local lock_timeout = '5s';
 alter table outbox add column if not exists priority varchar(16);
+commit;
 ```
+
+**The change is short at any size, but it waits for the table's lock**, behind
+every transaction that is open on the table, and every writer waits behind it
+meanwhile. The changeset gives that wait up after 5 seconds: the start fails,
+nothing is left behind, and the next start tries again. A start that keeps
+failing with a lock timeout has a long transaction (or a vacuum against
+wraparound) on the table to end first. The changesets of earlier versions that
+add columns - 003, 004, 007 and 009 - wait without a limit, and stay so: they
+are released. A service that comes from before 1.12.0 runs some of them at the
+same start.
 
 The column goes first and the pods roll after it. Pods of 1.12.0 keep relaying
 on the table with the column - **and may send a few rows twice as it
@@ -1925,8 +1973,9 @@ measured). **Roll at a low backlog.**
 `opentmf.outbox.priority.enabled: true` - "Priority classes" has the steps,
 what the relay does then and what it does not. The indexes are built
 `CONCURRENTLY` at the start that first includes the file, and that start lasts
-as long as the build: with millions of OPEN rows give the start-up probe the
-time or apply the file's statements out of band first, outside a transaction.
+as long as the build: with a large table give the start-up probe the time, or
+build them while the service runs ("On a large table, without a build at a
+start" under "Priority classes").
 The indexes hold open CONCURRENT rows only, so they stay small; their build
 still reads the whole table, as every index build does.
 
@@ -2027,8 +2076,13 @@ until it regenerates or extends it with these two.
        the next start drops it and builds it again.
      - **A start-up probe shorter than the build kills the pod mid-build,
        leaves an INVALID index, and every restart builds again.** With millions
-       of rows, either give the start-up probe the time, or apply the two
-       statements out of band first (next point).
+       of rows, either give the start-up probe the time, or build the index
+       before the upgrade, while the old version runs: `create index
+       concurrently ix_outbox_aggregate on outbox (aggregate_type,
+       aggregate_id, id);`, outside a transaction. **Corrected in 1.13.0:** that
+       holds for an upgrade straight to 1.13.0 or later, whose changeset leaves
+       a valid index of these columns as it is. The changeset of 1.12.0 itself
+       drops it and builds it again at the start, whoever built it.
      - What is measured and what is not: the times above were measured on one
        machine and no test asserts them. A build while other pods append, and a
        build behind a long open transaction, are not tested.

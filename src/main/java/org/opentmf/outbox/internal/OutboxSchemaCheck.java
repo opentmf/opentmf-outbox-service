@@ -2,9 +2,12 @@ package org.opentmf.outbox.internal;
 
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import javax.sql.DataSource;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.dao.DataAccessException;
@@ -63,15 +66,50 @@ final class OutboxSchemaCheck {
   /** The opt-in changelog of the priority classes' indexes (1.13.0). */
   static final String PRIORITY_CHANGELOG = "db/changelog/opentmf-outbox-priority.sql";
 
+  /**
+   * What an index is made of, as the catalog's tables say it - never PostgreSQL's rendering of the
+   * definition, which may differ between its versions: the columns in order, the first {@code
+   * keys} of them the key ({@code (expression)} for one that is no plain column), whether it is
+   * unique and whether it is partial.
+   */
+  private record Shape(String columns, int keys, boolean unique, boolean partial) {}
+
   /** The indexes the claim and the gauges by priority class read: that changelog's four. */
-  static final List<String> PRIORITY_INDEXES =
-      List.of(
-          "ix_outbox_priority_keyed",
-          "ix_outbox_priority_unkeyed",
-          "ix_outbox_priority_since",
-          "ix_outbox_priority_parked");
+  private static final Map<String, Shape> PRIORITY_SHAPES = priorityShapes();
+
+  static final Set<String> PRIORITY_INDEXES = PRIORITY_SHAPES.keySet();
+
+  /** The four indexes' names, validity and shape; the definition is for the reader of a line. */
+  private static final String PRIORITY_INDEX_QUERY =
+      """
+      select c.relname, i.indisvalid,
+             (select string_agg(coalesce(a.attname, '(expression)'), ', ' order by k.pos)
+                from unnest(i.indkey) with ordinality as k(attnum, pos)
+                left join pg_attribute a
+                  on a.attrelid = i.indrelid and a.attnum = k.attnum and k.attnum <> 0),
+             i.indnkeyatts, i.indisunique, i.indpred is not null,
+             pg_get_indexdef(i.indexrelid)
+        from pg_index i join pg_class c on c.oid = i.indexrelid
+       where i.indrelid = cast('outbox' as regclass)
+      """;
+
+  /** An index of the outbox table. */
+  private record Index(boolean valid, Shape shape, String definition) {}
 
   private OutboxSchemaCheck() {}
+
+  private static Map<String, Shape> priorityShapes() {
+    Map<String, Shape> shapes = new LinkedHashMap<>();
+    shapes.put(
+        "ix_outbox_priority_keyed",
+        new Shape("(expression), ordering_key, id, priority", 3, false, true));
+    shapes.put(
+        "ix_outbox_priority_unkeyed", new Shape("(expression), id, priority", 2, false, true));
+    shapes.put(
+        "ix_outbox_priority_since", new Shape("(expression), (expression)", 2, false, true));
+    shapes.put("ix_outbox_priority_parked", new Shape("priority", 1, false, true));
+    return Collections.unmodifiableMap(shapes);
+  }
 
   /**
    * {@link #check(DataSource)}, and with the priority classes switched on ({@code
@@ -80,21 +118,27 @@ final class OutboxSchemaCheck {
    * one error naming each index that is missing or INVALID (a concurrent build that failed) and
    * the changelog that builds them. With the switch off nothing of this runs: a service that does
    * not use the classes never needs the indexes.
+   *
+   * <p>An index of the right name and of another shape - built by hand, mistyped - does not refuse
+   * the start: no order and no row depends on it, only the claim's cost. One warning names it.
    */
   static OutboxSchemaCheck check(DataSource dataSource, boolean priorityClasses) {
     OutboxSchemaCheck checked = check(dataSource);
     if (!priorityClasses) {
       return checked;
     }
-    Map<String, Boolean> found = new HashMap<>();
-    RowCallbackHandler eachIndex = row -> found.put(row.getString(1), row.getBoolean(2));
+    Map<String, Index> found = new HashMap<>();
+    RowCallbackHandler eachIndex =
+        row ->
+            found.put(
+                row.getString(1),
+                new Index(
+                    row.getBoolean(2),
+                    new Shape(
+                        row.getString(3), row.getInt(4), row.getBoolean(5), row.getBoolean(6)),
+                    row.getString(7)));
     try {
-      new JdbcTemplate(dataSource)
-          .query(
-              "select c.relname, i.indisvalid from pg_index i"
-                  + " join pg_class c on c.oid = i.indexrelid"
-                  + " where i.indrelid = cast('outbox' as regclass)",
-              eachIndex);
+      new JdbcTemplate(dataSource).query(PRIORITY_INDEX_QUERY, eachIndex);
     } catch (DataAccessException ex) {
       log.warn(
           "Outbox priority index check not run - the probe failed; the start goes on", ex);
@@ -103,7 +147,9 @@ final class OutboxSchemaCheck {
     List<String> missing =
         PRIORITY_INDEXES.stream().filter(index -> !found.containsKey(index)).toList();
     List<String> invalid =
-        PRIORITY_INDEXES.stream().filter(index -> Boolean.FALSE.equals(found.get(index))).toList();
+        PRIORITY_INDEXES.stream()
+            .filter(index -> found.containsKey(index) && !found.get(index).valid())
+            .toList();
     if (!missing.isEmpty() || !invalid.isEmpty()) {
       throw new IllegalStateException(
           ("opentmf.outbox.priority.enabled is true, and the outbox table lacks the indexes the"
@@ -113,7 +159,22 @@ final class OutboxSchemaCheck {
                   + " changeset drops and builds it again), or switch the classes off.")
               .formatted(missing, invalid, PRIORITY_CHANGELOG));
     }
+    PRIORITY_SHAPES.forEach((index, shape) -> warnOfAnotherShape(index, shape, found.get(index)));
     return checked;
+  }
+
+  private static void warnOfAnotherShape(String name, Shape shape, Index found) {
+    if (!shape.equals(found.shape())) {
+      log.warn(
+          "Outbox index {} is not the one {} builds, and the claim by priority class may read the"
+              + " whole backlog. Found: {}. The changelog builds: columns {} (the first {} are the"
+              + " key), not unique, partial. Drop it and build it with the changelog's statement.",
+          name,
+          PRIORITY_CHANGELOG,
+          found.definition(),
+          shape.columns(),
+          shape.keys());
+    }
   }
 
   /**

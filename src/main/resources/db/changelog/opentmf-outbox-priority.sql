@@ -1,6 +1,8 @@
 --liquibase formatted sql
 
 --changeset opentmf-outbox:priority-001-claim-and-gauge-indexes runInTransaction:false
+--preconditions onFail:MARK_RAN onError:HALT onFailMessage:the four indexes of the priority classes are there already and valid - this changeset marked ran, they stay as they are.
+--precondition-sql-check expectedResult:0 SELECT CASE WHEN count(*) = 4 THEN 1 ELSE 0 END FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE i.indrelid = to_regclass('outbox') AND i.indisvalid AND c.relname IN ('ix_outbox_priority_keyed', 'ix_outbox_priority_unkeyed', 'ix_outbox_priority_since', 'ix_outbox_priority_parked')
 -- 1.13.0, OPT-IN: the indexes of the priority classes (opentmf.outbox.priority.enabled=true).
 -- A service that switches the classes on includes this file AFTER db/changelog/opentmf-outbox.sql
 -- (whose changeset 011 adds the priority column); a service that does not, never includes it and
@@ -27,7 +29,8 @@
 -- Built CONCURRENTLY (hence runInTransaction:false), each preceded by a DROP ... IF EXISTS, as in
 -- the library's other index changesets: appends and the relay go on while they build, and a
 -- failed concurrent build leaves an INVALID index and this changeset unmarked - the next run
--- rebuilds it.
+-- rebuilds it. A service that may not build them at a start runs the statements below itself, one
+-- by one and outside a transaction, while it runs; this changeset is then marked ran.
 drop index concurrently if exists ix_outbox_priority_keyed;
 create index concurrently ix_outbox_priority_keyed on outbox ((case priority when 'HIGH' then 1 when 'LOW' then 3 else 2 end), ordering_key, id) include (priority) where lane = 'CONCURRENT' and ordering_key is not null and coalesce(parked_on, cancelled_on, relayed_on) is null;
 drop index concurrently if exists ix_outbox_priority_unkeyed;

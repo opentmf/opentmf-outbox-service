@@ -7,7 +7,9 @@ property, `priority`, on `OutboxRow` - a string (`HIGH`, `NORMAL`, `LOW`) or nul
 It is an addition to the service's own contract: a MINOR of it. And regenerate a schema snapshot:
 one changeset joins the changelog, `011-outbox-priority`. README "Upgrading to 1.13.0" has the
 steps. **Roll at a low backlog:** as the column arrives, a pod of 1.12.0 may send a few rows twice,
-at most one for each of its pooled connections, with the same idempotency key.
+at most one for each of its pooled connections, with the same idempotency key. The changeset
+waits 5 seconds at most for the table's lock; behind a longer transaction the start fails and the
+next one tries again.
 
 ### Added
 
@@ -31,7 +33,10 @@ at most one for each of its pooled connections, with the same idempotency key.
   after the library's own - four partial indexes over the open CONCURRENT rows, built
   `CONCURRENTLY` - and set the property; with the switch on and an index missing or invalid the
   start is refused, naming each. A service that does not switch on includes nothing and pays for
-  no index.
+  no index. A service with a large table may build the four itself while it runs and switch on at
+  a later start: README "Priority classes" has the steps and the statements, and over four valid
+  indexes the opt-in changelog is marked ran and rebuilds none. An index of the right name and of
+  other columns is named in one WARN at the start.
   **Limits, all in README "Priority classes":** the CONCURRENT lane only - an ORDERED row is sent
   in `id` order whatever its class (one WARN per pod says so; the library's Kafka publisher is
   ORDERED unless `opentmf.outbox.kafka.lane=CONCURRENT`); the class orders the claims, so a row
@@ -113,6 +118,11 @@ at most one for each of its pooled connections, with the same idempotency key.
   times the claim's room) hid every other CONCURRENT row of the pod until its rows had been due
   for `claim-pause.max` (1 minute by default). The claims now read on from where the last one
   got, as they always did for keys. Rows with a key, and the ORDERED lane, are not touched.
+- **Changeset `010-outbox-aggregate-lookup` (1.12.0) no longer drops an index that is already
+  there.** For a large table README advised to build `ix_outbox_aggregate` out of band before the
+  upgrade, but the changeset dropped it and built it again at the start. Over a valid index of the
+  same three columns it is now marked ran. Its SQL and its checksum are unchanged, and a database
+  that recorded it is not touched. The advice in README "Upgrading to 1.12.0" is corrected.
 - A send failure whose chain of causes leads back into itself no longer holds the Kafka
   publisher's thread for good.
 
@@ -134,7 +144,8 @@ at most one for each of its pooled connections, with the same idempotency key.
 - `OutboxSkippedRowsIT` counts, on PostgreSQL, the claims a row waits behind a backlog that is
   left - a limited receiver's or a paused transport's, with keys and without, with the classes
   off and on - and the claims a pass spends on classes with nothing to serve.
-- `OutboxOnboardingIT` has a cell for a database the released 1.12.0 changelog migrated.
+- `OutboxOnboardingIT` has cells for a database the released 1.12.0 changelog migrated, for a
+  table locked while 011 waits, and for indexes built before the changeset that builds them.
 
 ## 1.12.0 - 2026-11-24
 

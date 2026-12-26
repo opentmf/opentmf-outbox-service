@@ -4,7 +4,12 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.awaitility.Awaitility.await;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.sun.net.httpserver.HttpServer;
+import com.zaxxer.hikari.HikariDataSource;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -27,6 +32,7 @@ import org.opentmf.outbox.OutboxHeaders;
 import org.opentmf.outbox.OutboxMaintenanceService;
 import org.opentmf.outbox.OutboxRowView;
 import org.opentmf.outbox.OutboxTestApplication;
+import org.slf4j.LoggerFactory;
 import org.springframework.boot.WebApplicationType;
 import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.context.ConfigurableApplicationContext;
@@ -358,5 +364,56 @@ class OutboxSchemaCheckIT {
         start(false, "validate", WITH_THE_CLASS_INDEXES, true)) {
       assertThat(context.isRunning()).isTrue();
     }
+  }
+
+  /**
+   * An index of the right name with another definition - a service that built it by hand and
+   * mistyped: the start goes on, since no order and no row depends on it, and ONE line names that
+   * index, what it is and what the changelog builds.
+   */
+  @Test
+  void theClassesOn_anIndexOfAnotherDefinition_starts_andNamesItInOneWarning() throws Exception {
+    start(true, "validate", WITH_THE_CLASS_INDEXES, false).close();
+    sql(
+        url,
+        "drop index ix_outbox_priority_unkeyed",
+        "create index ix_outbox_priority_unkeyed on outbox (id) where ordering_key is null");
+
+    List<String> warnings = warningsOfAStartWithTheClasses();
+
+    assertThat(warnings).hasSize(1);
+    assertThat(warnings.get(0))
+        .contains("ix_outbox_priority_unkeyed")
+        .contains("(id) WHERE (ordering_key IS NULL)")
+        .contains(OutboxSchemaCheck.PRIORITY_CHANGELOG)
+        .doesNotContain("ix_outbox_priority_keyed", "ix_outbox_priority_since");
+  }
+
+  /** The indexes the changelog builds are the ones the check expects: no word about them. */
+  @Test
+  void theClassesOn_theChangelogsOwnIndexes_startWithoutAWarning() {
+    start(true, "validate", WITH_THE_CLASS_INDEXES, false).close();
+
+    assertThat(warningsOfAStartWithTheClasses()).isEmpty();
+  }
+
+  private List<String> warningsOfAStartWithTheClasses() {
+    Logger logger = (Logger) LoggerFactory.getLogger(OutboxSchemaCheck.class);
+    ListAppender<ILoggingEvent> lines = new ListAppender<>();
+    lines.start();
+    try (HikariDataSource dataSource = new HikariDataSource()) {
+      dataSource.setJdbcUrl(url);
+      dataSource.setUsername(postgres.getUsername());
+      dataSource.setPassword(postgres.getPassword());
+      dataSource.setMaximumPoolSize(1);
+      logger.addAppender(lines);
+      OutboxSchemaCheck.check(dataSource, true);
+    } finally {
+      logger.detachAppender(lines);
+    }
+    return lines.list.stream()
+        .filter(line -> line.getLevel() == Level.WARN)
+        .map(ILoggingEvent::getFormattedMessage)
+        .toList();
   }
 }

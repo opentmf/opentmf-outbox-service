@@ -1,21 +1,29 @@
 package org.opentmf.outbox;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowable;
 
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import liquibase.Scope;
 import liquibase.command.CommandScope;
 import liquibase.resource.DirectoryResourceAccessor;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.postgresql.PostgreSQLContainer;
@@ -36,6 +44,16 @@ class OutboxOnboardingIT {
       new PostgreSQLContainer("postgres:18.1-alpine3.22");
 
   private static final String LIBRARY_CHANGELOG = "db/changelog/opentmf-outbox.sql";
+  private static final String PRIORITY_CHANGELOG = "db/changelog/opentmf-outbox-priority.sql";
+  private static final String BOTH_CHANGELOGS = "db/test-changelog-priority.xml";
+  private static final String AGGREGATE_INDEX_ID =
+      "select cast(cast('ix_outbox_aggregate' as regclass) as oid)";
+  private static final List<String> PRIORITY_INDEXES =
+      List.of(
+          "ix_outbox_priority_keyed",
+          "ix_outbox_priority_unkeyed",
+          "ix_outbox_priority_since",
+          "ix_outbox_priority_parked");
   private static final String RELEASED_1_1_0_CHANGELOG = "db/changelog-1.1.0/opentmf-outbox.sql";
   private static final String RELEASED_1_2_1_CHANGELOG = "db/changelog-1.2.1/opentmf-outbox.sql";
   private static final String RELEASED_1_3_0_CHANGELOG = "db/changelog-1.3.0/opentmf-outbox.sql";
@@ -455,6 +473,7 @@ class OutboxOnboardingIT {
             + " created_on, attempts, next_attempt_on) values ('a', 'b', 'c', 'd', '{}', now(), 0,"
             + " now())");
     long indexesBefore = indexCount(url);
+    long aggregateIndex = number(url, AGGREGATE_INDEX_ID);
 
     liquibaseUpdate(url, LIBRARY_CHANGELOG);
 
@@ -463,6 +482,7 @@ class OutboxOnboardingIT {
     assertThat(after.get(10)).startsWith("011-outbox-priority|").endsWith("|EXECUTED");
     assertThat(columnNullability(url)).containsEntry("priority", true);
     assertThat(indexCount(url)).as("011 builds no index").isEqualTo(indexesBefore);
+    assertThat(number(url, AGGREGATE_INDEX_ID)).as("010's stays").isEqualTo(aggregateIndex);
     try (Connection c =
             DriverManager.getConnection(url, postgres.getUsername(), postgres.getPassword());
         Statement st = c.createStatement();
@@ -478,6 +498,172 @@ class OutboxOnboardingIT {
     }
     liquibaseUpdate(url, LIBRARY_CHANGELOG);
     assertThat(changelogRows(url)).hasSize(11);
+  }
+
+  /**
+   * 011 needs the table's exclusive lock, and while it waits for it every writer waits behind it.
+   * Behind a transaction that stays open it gives the wait up inside its limit and leaves nothing:
+   * no column, no record, Liquibase's own lock free. The next run applies it.
+   */
+  @Test
+  void aTableLockedByAnotherTransaction_011GivesUpInsideItsLimit_andTheNextRunAppliesIt()
+      throws Exception {
+    String url = freshDatabase("locked011");
+    liquibaseUpdate(url, LIBRARY_CHANGELOG, releasedChangelogRoot(RELEASED_1_12_0_CHANGELOG));
+
+    try (Connection reader =
+            DriverManager.getConnection(url, postgres.getUsername(), postgres.getPassword());
+        Statement st = reader.createStatement()) {
+      reader.setAutoCommit(false);
+      st.execute("select count(*) from outbox"); // the table's weakest lock, until the commit
+      CompletableFuture<Throwable> update =
+          CompletableFuture.supplyAsync(
+              () -> catchThrowable(() -> liquibaseUpdate(url, LIBRARY_CHANGELOG)));
+      long begun = System.nanoTime();
+      Throwable failure;
+      try {
+        failure = update.get(20, TimeUnit.SECONDS);
+      } finally {
+        reader.rollback(); // an update that waits on is let go, whatever the verdict
+      }
+      assertThat(failure).as("the update gives up").isNotNull();
+      assertThat(failure).hasStackTraceContaining("lock timeout");
+      assertThat(Duration.ofNanos(System.nanoTime() - begun)).isLessThan(Duration.ofSeconds(15));
+    }
+    assertThat(changelogRows(url)).hasSize(10).doesNotContainKey("011-outbox-priority");
+    assertThat(columnNullability(url)).doesNotContainKey("priority");
+    assertThat(number(url, "select count(*) from databasechangeloglock where locked")).isZero();
+
+    liquibaseUpdate(url, LIBRARY_CHANGELOG);
+
+    assertThat(changelogRows(url)).containsEntry("011-outbox-priority", "EXECUTED");
+    assertThat(columnNullability(url)).containsEntry("priority", true);
+  }
+
+  /**
+   * A 1.11.0 service with a large table that builds 010's index itself, while it runs: 010 is
+   * marked ran at the upgrade and the index stays - it is not dropped and built again at a start.
+   */
+  @Test
+  void theAggregateIndexBuiltBefore_010IsMarkedRan_andTheIndexStays() throws Exception {
+    String url = freshDatabase("prebuilt010");
+    liquibaseUpdate(url, LIBRARY_CHANGELOG, releasedChangelogRoot(RELEASED_1_11_0_CHANGELOG));
+    execute(
+        url,
+        "create index concurrently ix_outbox_aggregate on outbox"
+            + " (aggregate_type, aggregate_id, id)");
+    long built = number(url, AGGREGATE_INDEX_ID);
+
+    liquibaseUpdate(url, LIBRARY_CHANGELOG);
+
+    assertThat(number(url, AGGREGATE_INDEX_ID)).as("the same index").isEqualTo(built);
+    assertThat(changelogRows(url))
+        .containsEntry("010-outbox-aggregate-lookup", "MARK_RAN")
+        .containsEntry("011-outbox-priority", "EXECUTED");
+  }
+
+  /**
+   * An index of 010's name that does not serve the lookup is not its index - other columns, or the
+   * id only included and so not in order: 010 builds its own.
+   */
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "(aggregate_id, aggregate_type, id)",
+        "(aggregate_type, aggregate_id) include (id)"
+      })
+  void anotherIndexOfTheAggregateIndexsName_010BuildsItsOwn(String columns) throws Exception {
+    String url = freshDatabase("other010" + (columns.contains("include") ? "included" : "order"));
+    liquibaseUpdate(url, LIBRARY_CHANGELOG, releasedChangelogRoot(RELEASED_1_11_0_CHANGELOG));
+    execute(url, "create index ix_outbox_aggregate on outbox " + columns);
+
+    liquibaseUpdate(url, LIBRARY_CHANGELOG);
+
+    assertThat(indexDefinition(url, "ix_outbox_aggregate"))
+        .contains("(aggregate_type, aggregate_id, id)");
+    assertThat(changelogRows(url)).containsEntry("010-outbox-aggregate-lookup", "EXECUTED");
+  }
+
+  /**
+   * The indexes of the priority classes built by the service itself, with the file's statements
+   * while it runs: the file included later is marked ran, and the four indexes stay as they are.
+   */
+  @Test
+  void theClassIndexesBuiltBefore_theirChangelogIncludedLater_isMarkedRan_andRebuildsNone()
+      throws Exception {
+    String url = freshDatabase("prebuilt");
+    liquibaseUpdate(url, LIBRARY_CHANGELOG);
+    execute(url, statementsOf(PRIORITY_CHANGELOG));
+    Map<String, Long> built = indexIds(url);
+    assertThat(built).containsOnlyKeys(PRIORITY_INDEXES);
+
+    liquibaseUpdate(url, BOTH_CHANGELOGS);
+
+    assertThat(indexIds(url)).as("the same indexes, not built again").isEqualTo(built);
+    assertThat(changelogRows(url))
+        .containsEntry("priority-001-claim-and-gauge-indexes", "MARK_RAN");
+  }
+
+  /** One of the four INVALID - its concurrent build failed: the file builds the four again. */
+  @Test
+  void aClassIndexBuiltBeforeIsInvalid_theirChangelogIncludedLater_buildsThemAgain()
+      throws Exception {
+    String url = freshDatabase("prebuiltinvalid");
+    liquibaseUpdate(url, LIBRARY_CHANGELOG);
+    execute(url, statementsOf(PRIORITY_CHANGELOG));
+    execute(
+        url,
+        "update pg_index set indisvalid = false"
+            + " where indexrelid = cast('ix_outbox_priority_since' as regclass)");
+    Map<String, Long> built = indexIds(url);
+
+    liquibaseUpdate(url, BOTH_CHANGELOGS);
+
+    assertThat(indexIds(url)).containsOnlyKeys(PRIORITY_INDEXES);
+    assertThat(indexIds(url).values()).doesNotContainAnyElementsOf(built.values());
+    assertThat(invalidIndexes(url)).isZero();
+    assertThat(changelogRows(url))
+        .containsEntry("priority-001-claim-and-gauge-indexes", "EXECUTED");
+  }
+
+  /** The statements of a changelog as a person runs them by hand: its comments left out. */
+  private static String[] statementsOf(String changelog) throws Exception {
+    try (var in = OutboxOnboardingIT.class.getClassLoader().getResourceAsStream(changelog)) {
+      return Arrays.stream(
+              new String(in.readAllBytes(), StandardCharsets.UTF_8)
+                  .replaceAll("(?m)^--.*$", "")
+                  .split(";\\s*\\n"))
+          .map(String::strip)
+          .filter(each -> !each.isEmpty())
+          .toArray(String[]::new);
+    }
+  }
+
+  /** {@code index -> oid} of the class indexes: an index built again has another oid. */
+  private static Map<String, Long> indexIds(String url) throws SQLException {
+    Map<String, Long> ids = new LinkedHashMap<>();
+    try (Connection c =
+            DriverManager.getConnection(url, postgres.getUsername(), postgres.getPassword());
+        Statement st = c.createStatement();
+        ResultSet rs =
+            st.executeQuery(
+                "select relname, oid from pg_class where relkind = 'i'"
+                    + " and relname like 'ix\\_outbox\\_priority\\_%'")) {
+      while (rs.next()) {
+        ids.put(rs.getString(1), rs.getLong(2));
+      }
+    }
+    return ids;
+  }
+
+  private static long number(String url, String query) throws SQLException {
+    try (Connection c =
+            DriverManager.getConnection(url, postgres.getUsername(), postgres.getPassword());
+        Statement st = c.createStatement();
+        ResultSet rs = st.executeQuery(query)) {
+      rs.next();
+      return rs.getLong(1);
+    }
   }
 
   private long indexCount(String url) throws Exception {
