@@ -103,6 +103,21 @@ steps.
   keeps its retry path. A publisher of the service's own is not touched. README "A record too
   large for Kafka".
 
+### Dependencies
+
+- spring-boot-starter-parent 4.2.0 → 4.2.1: the library is compiled and tested against Boot
+  4.2.1; a consumer's own parent wins at runtime. The requirement stays Spring Boot 4.1+.
+
+### Build (contributors)
+
+- pitest-maven 1.30.2 → 1.31.1 (the mutation profile only).
+- The invariants suite's two cases of a slow receiver's backlog beside a healthy receiver's
+  rows, switched off since they were written, run with every build, and a third holds a
+  receiver that mostly answers, then fails every request slowly, then answers again; nine
+  scenarios (twelve cases) cover the priority classes. `-Dit.slow-receiver.after-failures=0` and
+  `-Dit.priority.enabled=false` run them without the limit and without the classes.
+- `OutboxOnboardingIT` has a cell for a database the released 1.12.0 changelog migrated.
+
 ## 1.12.0 - 2026-11-24
 
 ### Added

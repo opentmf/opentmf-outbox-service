@@ -7,7 +7,7 @@
   <parent>
     <groupId>org.springframework.boot</groupId>
     <artifactId>spring-boot-starter-parent</artifactId>
-    <version>4.2.0</version>
+    <version>4.2.1</version>
     <relativePath />
   </parent>
 
@@ -94,7 +94,7 @@
          the mutation profile sets no history and every run is a full run. The junit5
          plugin is 1.2.3 (1.2.1 crashes JDK 25 with "Coverage generation minion exited
          abnormally"). Quote both versions whenever the pin is. -->
-    <pitest.version>1.30.2</pitest.version>
+    <pitest.version>1.31.1</pitest.version>
     <pitest-junit5.version>1.2.3</pitest-junit5.version>
 
     <!-- Release machinery (donor: opentmf-db-lock-service). The Boot parent manages

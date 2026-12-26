@@ -2200,9 +2200,9 @@ Quality gates on this repo:
   and tests nothing. The gate above (unit tests, every IT execution, JaCoCo,
   local SonarQube) is run locally before every merge and cut.
 - **The invariants suite (1.9.0)** — `org.opentmf.outboxinvariants`, under
-  failsafe in the `invariants` profile. 39 scenarios in nine classes (A lanes, B leases,
+  failsafe in the `invariants` profile. 60 scenarios in eleven classes (A lanes, B leases,
   C policies, D database, E Kafka, F HTTP, G lifecycle, H ops, K production
-  shapes) drive two or three real pods (`PodApp`, a consumer-shaped
+  shapes and key runs, P priority classes) drive two or three real pods (`PodApp`, a consumer-shaped
   application; a child JVM for SIGKILL), PostgreSQL behind Toxiproxy (outages)
   and a real broker (paused), with a scripted receiver per destination prefix.
   Every scenario ends by driving the relay to quiescence and checking six
@@ -2212,13 +2212,18 @@ Quality gates on this repo:
   flight); I3 no starvation (no row waits longer than a sweep plus its lease
   while some pod has a free slot); I4 the gauges and counters equal the table;
   I5 no thread dies and every relay thread still runs a task; I6 no live lease
-  after quiescence, holds and parks justified. Findings are collected, never
+  after quiescence, holds and parks justified. I3 reads a pod's busy slots from
+  the scripted receiver, which knows the pod of every send; a send to a real
+  HTTP receiver (the F scenarios) does not name its pod on the wire, so I3 does
+  not see the slots such sends hold - the two F6 cases of a slow receiver and
+  the degraded one skip I3 and measure the waits of a healthy receiver's rows
+  themselves. Findings are collected, never
   the first only, and written to `target/invariants-report.tsv`; a scenario's
   seed is printed (`-Dit.seed=` re-runs it). Run one class or scenario with
   `-Dit.test=LeasesIT#b4*`; B5 with `-Dit.clock-corrected=false` shows the
   1.8.0 clock.
 - PIT (`mvn -Pmutation test-compile org.pitest:pitest-maven:mutationCoverage`)
-  on pitest-maven 1.30.2 with pitest-junit5-plugin 1.2.3, without incremental history:
+  on pitest-maven 1.31.1 with pitest-junit5-plugin 1.2.3, without incremental history:
   from 1.20 history needs the commercial arcmutate plugin, so every run is a full run.
   No mutation threshold: survivor review is the unit of work.
 
