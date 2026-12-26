@@ -239,9 +239,11 @@ class HttpOutboxPublisherTests {
     // the user info never reaches a log line
     assertThat(HttpOutboxPublisher.origin("https://user:secret@hub.example:8443/cb"))
         .isEqualTo("https://hub.example:8443");
+    assertThat(HttpOutboxPublisher.origin("http://@h/x")).isEqualTo("http://h");
     // an at sign in the path is the path's
     assertThat(HttpOutboxPublisher.origin("https://hub.example/cb/a@b"))
         .isEqualTo("https://hub.example");
+    assertThat(HttpOutboxPublisher.origin("http://h/@x")).isEqualTo("http://h");
   }
 
   @Test

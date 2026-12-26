@@ -456,7 +456,7 @@ class OutboxMetricsTests {
   void aRefresh_setsEachClassesGauges_pendingIncludesParked() {
     metrics.byPriorityClass();
     when(repository.countOpenNotParkedByClass()).thenReturn(classCounts(1, 20, 300));
-    when(repository.countParkedByClass()).thenReturn(classCounts(0, 2, 30));
+    when(repository.countParkedByClass()).thenReturn(classCounts(5, 2, 30));
     when(repository.countInFlightByClass(any(OffsetDateTime.class)))
         .thenReturn(classCounts(1, 4, 3));
     Instant now = Instant.now();
@@ -465,10 +465,10 @@ class OutboxMetricsTests {
 
     metrics.refresh();
 
-    assertThat(classGauge(OutboxMetrics.PRIORITY_PENDING, "high")).isEqualTo(1d);
+    assertThat(classGauge(OutboxMetrics.PRIORITY_PENDING, "high")).isEqualTo(6d);
     assertThat(classGauge(OutboxMetrics.PRIORITY_PENDING, "normal")).isEqualTo(22d);
     assertThat(classGauge(OutboxMetrics.PRIORITY_PENDING, "low")).isEqualTo(330d);
-    assertThat(classGauge(OutboxMetrics.PRIORITY_PARKED, "high")).isZero();
+    assertThat(classGauge(OutboxMetrics.PRIORITY_PARKED, "high")).isEqualTo(5d);
     assertThat(classGauge(OutboxMetrics.PRIORITY_PARKED, "normal")).isEqualTo(2d);
     assertThat(classGauge(OutboxMetrics.PRIORITY_PARKED, "low")).isEqualTo(30d);
     assertThat(classGauge(OutboxMetrics.PRIORITY_IN_FLIGHT, "high")).isEqualTo(1d);

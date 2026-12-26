@@ -175,6 +175,55 @@ class OutboxPriorityTurnsTests {
     assertThat(turns.sweeping()).isFalse();
   }
 
+  /** The room was full before the walk's first key: the cursor stays, that key is next again. */
+  @Test
+  void aWalkWhoseFirstKeyWasNotGoneThrough_keepsItsCursor() {
+    OutboxPriorityTurns turns = turns();
+    turns.owe(2);
+    turns.settle(
+        List.of(pick(1, "k", OutboxPriorityTurns.HIGH, 1, 1)), Set.of(), Set.of(1L), NO_SWEEP);
+    turns.owe(2);
+    turns.settle(
+        List.of(
+            pick(2, "m", OutboxPriorityTurns.HIGH, 1, 1),
+            pick(3, "n", OutboxPriorityTurns.HIGH, 2, 2)),
+        Set.of(2L, 3L),
+        Set.of(),
+        NO_SWEEP);
+    assertThat(turns.cursor(OutboxPriorityTurns.HIGH)).isEqualTo("k");
+    assertThat(turns.sweeping()).isFalse();
+  }
+
+  /** A walk its step bound stopped exactly where the round began has been round: no more. */
+  @Test
+  void aSweepThatComesBackExactlyToItsStart_isOver() {
+    OutboxPriorityTurns turns = turns();
+    turns.owe(8);
+    turns.settle(
+        List.of(pick(1, "k-250", OutboxPriorityTurns.LOW, 1, 1)), Set.of(), Set.of(1L), NO_SWEEP);
+    turns.owe(8);
+    turns.settle(List.of(), Set.of(), Set.of(), until(null, null, "k-400"));
+    turns.owe(8);
+    turns.settle(List.of(), Set.of(), Set.of(), until(null, null, "k-100"));
+    assertThat(turns.sweeping()).isTrue();
+    turns.owe(8);
+    turns.settle(List.of(), Set.of(), Set.of(), until(null, null, "k-250"));
+    assertThat(turns.sweeping()).isFalse();
+  }
+
+  /** A walk stopped at the very key it began after went past every other key in one claim. */
+  @Test
+  void aWalkStoppedAtItsOwnCursor_hasBeenRound() {
+    OutboxPriorityTurns turns = turns();
+    turns.owe(8);
+    turns.settle(
+        List.of(pick(1, "k-250", OutboxPriorityTurns.LOW, 1, 1)), Set.of(), Set.of(1L), NO_SWEEP);
+    turns.owe(8);
+    turns.settle(List.of(), Set.of(), Set.of(), until(null, null, "k-250"));
+    assertThat(turns.cursor(OutboxPriorityTurns.LOW)).isEqualTo("k-250");
+    assertThat(turns.sweeping()).isFalse();
+  }
+
   /** A round that began at the first key is over the moment the walk goes round the last. */
   @Test
   void aRoundBegunAtTheFirstKey_isOverWhenTheWalkWraps() {

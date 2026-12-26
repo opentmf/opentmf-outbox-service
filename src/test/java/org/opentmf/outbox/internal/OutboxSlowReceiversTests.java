@@ -283,6 +283,23 @@ class OutboxSlowReceiversTests {
     assertThat(receivers.anyLimited()).isFalse();
   }
 
+  /** The claims ask at every pass; the silent are looked for once in ten seconds, not more. */
+  @Test
+  void theSilentAreLookedFor_onceInTenSeconds() {
+    failSlowly(receivers, "h", 3);
+    nanos.addAndGet(OutboxSlowReceivers.SILENT.plusSeconds(1).toNanos());
+    receivers.endTheSilent("h"::equals); // looked: it holds a row, the limit stands
+
+    nanos.addAndGet(Duration.ofSeconds(5).toNanos());
+    receivers.endTheSilent(name -> false); // too soon after the last look
+    assertThat(receivers.allowed("h")).isEqualTo(1);
+
+    nanos.addAndGet(Duration.ofSeconds(5).toNanos());
+    receivers.endTheSilent(name -> false); // ten seconds after it
+    assertThat(receivers.allowed("h")).isEqualTo(OutboxSlowReceivers.ALL);
+    assertThat(gauge()).isZero();
+  }
+
   /** A send that still runs is no silence: the receiver holds its slot, the limit stands. */
   @Test
   void aLimitedReceiverThatStillHoldsARow_staysLimited_howeverLongItsSendRuns() {
