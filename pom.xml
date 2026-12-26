@@ -446,8 +446,8 @@
                   <message>This library builds with JDK 17.x (its bytecode/API baseline). Use a 17 JDK.</message>
                 </requireJavaVersion>
                 <requireMavenVersion>
-                  <version>[3.9,3.10)</version>
-                  <message>This library builds with Maven 3.9.x.</message>
+                  <version>[3.9,3.11)</version>
+                  <message>Build requires Maven 3.9.x or 3.10.x.</message>
                 </requireMavenVersion>
                 <!-- Snapshot normalization off: .mvn/maven.config turns the resolver's snapshot
                      normalization off, so a resolved timestamped

@@ -2169,8 +2169,8 @@ Quality gates on this repo:
   `SONAR_TOKEN` environment variable, never as `-Dsonar.token=` on a command line (it shows
   in the process list and in any log that echoes the command).
 - **Snapshot normalization is off** (`.mvn/maven.config`:
-  `-Daether.artifactResolver.snapshotNormalization=false`, Maven 3.9.x - the enforcer's
-  range). A resolved timestamped snapshot stays its own file instead of being copied over the
+  `-Daether.artifactResolver.snapshotNormalization=false`, Maven 3.9.x or 3.10.x - the
+  enforcer's range). A resolved timestamped snapshot stays its own file instead of being copied over the
   shared `<artifactId>-<base>-SNAPSHOT.jar`, which a second build beside this one would
   rewrite under the first one's running JVM. The enforcer stops every build at `validate`
   when the line is missing or overridden.
