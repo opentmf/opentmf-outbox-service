@@ -67,7 +67,7 @@ class OutboxSchemaCheckIT {
   private String aDatabaseAt(String released) throws Exception {
     String name = "schema" + DATABASES.incrementAndGet();
     sql(postgres.getJdbcUrl(), "create database " + name);
-    String url = postgres.getJdbcUrl().replaceAll("/[^/?]+(\\?|$)", "/" + name + "$1");
+    String database = postgres.getJdbcUrl().replaceAll("/[^/?]+(\\?|$)", "/" + name + "$1");
     Path root = Files.createTempDirectory("outbox-released");
     Path file = root.resolve(LIBRARY_CHANGELOG);
     Files.createDirectories(file.getParent());
@@ -76,12 +76,12 @@ class OutboxSchemaCheckIT {
     }
     CommandScope update =
         new CommandScope("update")
-            .addArgumentValue("url", url)
+            .addArgumentValue("url", database)
             .addArgumentValue("username", postgres.getUsername())
             .addArgumentValue("password", postgres.getPassword())
             .addArgumentValue("changelogFile", LIBRARY_CHANGELOG);
     Scope.child(Scope.Attr.resourceAccessor, new DirectoryResourceAccessor(root), update::execute);
-    return url;
+    return database;
   }
 
   private ConfigurableApplicationContext start(boolean liquibase, String ddlAuto) {

@@ -86,7 +86,6 @@ public interface OutboxEventRepository
       @Param("after2") String afterNormal,
       @Param("after3") String afterLow,
       @Param("limit") int limit,
-      @Param("steps") int steps,
       @Param("reservedNormal") int reservedNormal,
       @Param("reservedLow") int reservedLow);
 

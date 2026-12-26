@@ -393,9 +393,10 @@ class KafkaOutboxPublisherTests {
             new KafkaException(
                 "Cannot execute transactional method because we are in an error state",
                 new RecordTooLargeException(PRODUCER_SAID)));
+    OutboxEvent row = event("topic", null);
 
     assertThatExceptionOfType(TerminalOutboxException.class)
-        .isThrownBy(() -> publisher.publish(event("topic", null)))
+        .isThrownBy(() -> publisher.publish(row))
         .withMessageContaining("too large for Kafka topic topic")
         .withMessageContaining("value 2 bytes");
   }

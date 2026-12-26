@@ -235,13 +235,13 @@ class OutboxOpsOpenApiTests {
         (Map<String, Object>) ((Map<String, Object>) row.get("properties")).get("priority");
 
     // a row an earlier version wrote has no class: the view serves the property as null
-    assertThat(priority.get("type")).isEqualTo(Arrays.asList("string", "null"));
+    assertThat(priority).containsEntry("type", Arrays.asList("string", "null"));
     List<Object> classes = new ArrayList<>();
     for (OutboxPriority each : OutboxPriority.values()) {
       classes.add(each.name());
     }
     classes.add(null);
-    assertThat(priority.get("enum")).isEqualTo(classes);
+    assertThat(priority).containsEntry("enum", classes);
     assertThat(row)
         .as("a consumer's contract at an earlier paste stays valid: the row requires nothing")
         .doesNotContainKey("required");

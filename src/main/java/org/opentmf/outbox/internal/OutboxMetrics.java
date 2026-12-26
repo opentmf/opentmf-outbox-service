@@ -86,6 +86,8 @@ class OutboxMetrics implements SmartLifecycle {
   static final String RELAY_LAG = "opentmf.outbox.relay-lag";
   static final String METRICS_AGE = "opentmf.outbox.metrics-age";
   static final String CLAIMS_PAUSED = "opentmf.outbox.claims.paused";
+  private static final String SECONDS = "seconds";
+
   static final String RECEIVERS_LIMITED = "opentmf.outbox.receivers.limited";
   static final String RELAY_RUNNING = "opentmf.outbox.relay.running";
   static final String RELAYED = "opentmf.outbox.relayed";
@@ -187,12 +189,12 @@ class OutboxMetrics implements SmartLifecycle {
           .register(registry);
       Gauge.builder(RELAY_LAG, this, m -> m.relayLagSeconds(lane))
           .tag(TAG_LANE, tag)
-          .baseUnit("seconds")
+          .baseUnit(SECONDS)
           .description("How long the lane's oldest released pending row has been deliverable")
           .register(registry);
     }
     Gauge.builder(METRICS_AGE, this, OutboxMetrics::metricsAgeSeconds)
-        .baseUnit("seconds")
+        .baseUnit(SECONDS)
         .description("Seconds since the outbox gauges were last refreshed successfully")
         .register(registry);
     Gauge.builder(RECEIVERS_LIMITED, receiversLimited, AtomicInteger::get)
@@ -232,7 +234,7 @@ class OutboxMetrics implements SmartLifecycle {
           .register(registry);
       Gauge.builder(PRIORITY_RELAY_LAG, this, m -> m.relayLagSeconds(priority))
           .tag(TAG_PRIORITY, tag)
-          .baseUnit("seconds")
+          .baseUnit(SECONDS)
           .description(
               "How long the class's oldest pending CONCURRENT row that is not parked has been"
                   + " deliverable - it grows while the class is not served")

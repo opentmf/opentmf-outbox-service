@@ -58,7 +58,6 @@ class OutboxPriorityPlanIT {
           Map.entry("after", "varchar"),
           Map.entry("until", "varchar"),
           Map.entry("limit", "int"),
-          Map.entry("steps", "int"),
           Map.entry("reservedNormal", "int"),
           Map.entry("reservedLow", "int"),
           Map.entry("ids", "varchar"),
@@ -104,13 +103,19 @@ class OutboxPriorityPlanIT {
     assertThat(explained.get("Plan").get("Total Cost").asDouble())
         .as(what + ": the planner's estimated cost")
         .isLessThan(COST_BOUND);
-    assertThat(all)
-        .filteredOn(n -> "ix_outbox_claimed_until".equals(n.path("Index Name").asString(null)))
-        .allSatisfy(
-            n ->
-                assertThat(n.get("Plan Rows").asLong())
-                    .as(what + ": the estimate of the rows under a lease")
-                    .isLessThanOrEqualTo(IN_FLIGHT_ROWS_ESTIMATE_BOUND));
+    for (JsonNode node : all) { // a plan that does not read the leases at all has none to bound
+      if ("ix_outbox_claimed_until".equals(node.path("Index Name").asString(null))) {
+        assertThat(node.get("Plan Rows").asLong())
+            .as(what + ": the estimate of the rows under a lease")
+            .isLessThanOrEqualTo(IN_FLIGHT_ROWS_ESTIMATE_BOUND);
+      }
+    }
+  }
+
+  /** The keys a class's walk reads at most, for a claim of {@code limit} rows. */
+  private static int steps(int limit) {
+    return Math.max(
+        OutboxPriorityClaimSql.STEP_FLOOR, limit * OutboxPriorityClaimSql.STEPS_PER_ROW);
   }
 
   @BeforeAll
@@ -266,7 +271,6 @@ class OutboxPriorityPlanIT {
                   "after2", quoted(afterNormal),
                   "after3", quoted(afterLow),
                   "limit", String.valueOf(limit),
-                  "steps", String.valueOf(OutboxPriorityTurns.steps(limit)),
                   "reservedNormal", String.valueOf(reservedNormal),
                   "reservedLow", String.valueOf(reservedLow)));
       JsonNode plan = explained.get("Plan");
@@ -363,7 +367,7 @@ class OutboxPriorityPlanIT {
     execute(
         rows("mix:", 20_000, 1, "LOW"), rows("mix:", 20_000, 1, "HIGH"), rows("zz:", 1, 3, "LOW"));
     try {
-      long bound = BUFFER_BOUND + BUFFERS_PER_STEP * OutboxPriorityTurns.steps(8);
+      long bound = BUFFER_BOUND + BUFFERS_PER_STEP * steps(8);
       assertThat(claim("keys of two classes", "", "", "", 8, 1, 1, bound)).containsOnly(8L);
       // past the keys of two classes the LOW walk finds the one key that is only LOW's
       assertThat(claim("keys of two classes, LOW past them", "", "", "mix:9999999", 8, 1, 1, bound))
@@ -407,7 +411,7 @@ class OutboxPriorityPlanIT {
         "update outbox set next_attempt_on = now() + interval '1 hour' where relayed_on is null",
         rows("high:", 100, 1, "HIGH"));
     try {
-      long bound = BUFFER_BOUND + BUFFERS_PER_STEP * OutboxPriorityTurns.steps(8);
+      long bound = BUFFER_BOUND + BUFFERS_PER_STEP * steps(8);
       assertThat(claim("a class backing off", "", "", "", 8, 1, 1, bound)).containsOnly(8L);
     } finally {
       execute(CLEAN);
@@ -656,7 +660,6 @@ class OutboxPriorityPlanIT {
                 "after2", quoted("hub:k" + run * 7),
                 "after3", quoted(""),
                 "limit", String.valueOf(run * 12),
-                "steps", String.valueOf(OutboxPriorityTurns.steps(run * 12)),
                 "reservedNormal", String.valueOf(run * 2),
                 "reservedLow", String.valueOf(run));
         st.execute(

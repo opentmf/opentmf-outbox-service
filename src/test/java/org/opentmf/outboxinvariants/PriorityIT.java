@@ -66,15 +66,6 @@ class PriorityIT {
     return "opentmf.outbox.concurrent.max-in-flight=" + slots;
   }
 
-  private static void pause(Duration time) {
-    try {
-      Thread.sleep(time.toMillis());
-    } catch (InterruptedException ex) {
-      Thread.currentThread().interrupt();
-      throw new IllegalStateException(ex);
-    }
-  }
-
   /** Each row's class as the table holds it; {@code "NORMAL"} for a row without one. */
   private static Map<Long, String> classes() {
     Map<Long, String> classes = new HashMap<>();
@@ -211,7 +202,7 @@ class PriorityIT {
       Receiver.script("inv:p3/", Script.concurrent().latency(Duration.ofMillis(20)));
       Scenario.insertConcurrent("inv:p3/low-", 3_000, 1, "LOW", true);
       Pod pod = s.startPod("pod-a");
-      pause(Duration.ofSeconds(2));
+      Waits.deafly(Duration.ofSeconds(2));
       Instant appended = Instant.now();
       long urgent =
           pod.append(

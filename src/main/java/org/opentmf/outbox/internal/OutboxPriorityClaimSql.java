@@ -24,8 +24,8 @@ package org.opentmf.outbox.internal;
  * <ul>
  *   <li>{@code walk} - a skip-scan over the keys that hold an open row of the class: the keys
  *       above the class's cursor, then, when those ran out, the keys up to it - one index descent
- *       per key, at most {@code :steps} keys. The walk wraps round because its keys ran out, never
- *       because another pod holds heads locked: nothing is locked while it runs;
+ *       per key, at most its step bound of keys. The walk wraps round because its keys ran out,
+ *       never because another pod holds heads locked: nothing is locked while it runs;
  *   <li>{@code heads} - a key counts when it is not in flight, holds a DUE row of the class (one
  *       probe) and no due row of a more urgent class (one probe) - so a key is in exactly one
  *       class's walk, and a lower class's share is never spent on a key the urgent class serves
@@ -36,9 +36,9 @@ package org.opentmf.outbox.internal;
  *       {@code id} among the heads walked up to it, so what is picked is always a PREFIX of the
  *       walk and of the rows without a key. {@code pos} is the place in that order, {@code
  *       key_pos} a head's place in the walk;
- *   <li>one more row per class, with no row id: how far a walk got that was stopped by {@code
- *       :steps} before it found {@code :limit} heads - {@code claim_until_N} of the result, given
- *       only when every head the walk found was picked. The caller moves the class's cursor
+ *   <li>one more row per class, with no row id: how far a walk got that was stopped by its
+ *       step bound before it found {@code :limit} heads - {@code claim_until_N} of the result,
+ *       given only when every head the walk found was picked. The caller moves the class's cursor
  *       there, so the keys a walk steps over (in flight, backing off, held, a more urgent class's)
  *       cost a claim a bounded number of probes and never hide the keys behind them.
  * </ul>
@@ -89,7 +89,7 @@ final class OutboxPriorityClaimSql {
   /** A keyed head's place among its walk's keys; null for a row without a key. */
   static final String KEY_POS = "claim_key_pos";
 
-  /** How far the HIGH walk got when {@code :steps} stopped it, every head it found picked. */
+  /** How far the HIGH walk got when its step bound stopped it, every head it found picked. */
   static final String UNTIL_HIGH = "claim_until_1";
 
   /** The same for the NORMAL walk. */
@@ -98,18 +98,27 @@ final class OutboxPriorityClaimSql {
   /** The same for the LOW walk. */
   static final String UNTIL_LOW = "claim_until_3";
 
+  /** A class's walk reads at most this many keys per row asked for, and never fewer than... */
+  static final int STEPS_PER_ROW = 4;
+
+  /** ...this many: stepping over one key costs about four index descents. */
+  static final int STEP_FLOOR = 200;
+
   /**
    * The claim of the three classes. Parameters: {@code :now}; the classes' cursors {@code
    * :after1} (HIGH), {@code :after2} (NORMAL), {@code :after3} (LOW), {@code ""} = from the first
    * key; {@code :limit} - the rows to pick, and the heads each class reads at most; {@code
-   * :steps} - the keys each class walks at most; {@code :reservedNormal} and {@code :reservedLow}
-   * - the rows owed to the two lower classes, picked before any other.
+   * :reservedNormal} and {@code :reservedLow} - the rows owed to the two lower classes, picked
+   * before any other. The keys each class walks at most - its step bound - are the statement's
+   * own: {@value #STEPS_PER_ROW} for every row asked for, and never fewer than {@value
+   * #STEP_FLOOR}.
    */
   static final String CLAIM =
       """
       with recursive
         args (now, lim, steps) as (
-          select cast(:now as timestamptz), cast(:limit as integer), cast(:steps as integer)),
+          select cast(:now as timestamptz), cast(:limit as integer),
+            greatest(200, cast(:limit as integer) * 4)),
         in_flight as (
           select coalesce(array_agg(distinct f.ordering_key), '{}') as keys from outbox f
           where f.claimed_until > (select a.now from args a)

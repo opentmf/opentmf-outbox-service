@@ -3115,7 +3115,7 @@ class OutboxRelayWorkerTests {
   private void theClassesOn() {
     properties.getPriority().setEnabled(true);
     when(repository.claimByPriority(
-            any(), any(), any(), any(), anyInt(), anyInt(), anyInt(), anyInt()))
+            any(), any(), any(), any(), anyInt(), anyInt(), anyInt()))
         .thenAnswer(
             inv ->
                 claimByPriority(
@@ -3124,7 +3124,7 @@ class OutboxRelayWorkerTests {
                       null, inv.getArgument(1), inv.getArgument(2), inv.getArgument(3)
                     },
                     inv.getArgument(4),
-                    new int[] {0, 0, inv.getArgument(6), inv.getArgument(7)}));
+                    new int[] {0, 0, inv.getArgument(5), inv.getArgument(6)}));
   }
 
   /** The ids delivered, in the order their sends began. */
@@ -3153,7 +3153,7 @@ class OutboxRelayWorkerTests {
     assertThat(delivered).containsExactlyInAnyOrder(1L, 2L); // by key, as ever: the LOW row first
     verify(repository).claimConcurrent(any(), eq(""), eq(2));
     verify(repository, never())
-        .claimByPriority(any(), any(), any(), any(), anyInt(), anyInt(), anyInt(), anyInt());
+        .claimByPriority(any(), any(), any(), any(), anyInt(), anyInt(), anyInt());
   }
 
   /** The switch on: HIGH keys first, then NORMAL, then LOW - and no statement without classes. */
@@ -3176,7 +3176,7 @@ class OutboxRelayWorkerTests {
 
     verify(repository)
         .claimByPriority(
-            any(), eq(""), eq(""), eq(""), eq(2), eq(OutboxPriorityTurns.steps(2)), eq(0), eq(0));
+            any(), eq(""), eq(""), eq(""), eq(2), eq(0), eq(0));
     verify(repository, never()).claimConcurrent(any(), any(), anyInt());
     verify(repository, never()).claimConcurrentWrap(any(), any(), anyInt());
     verify(repository, never()).concurrentHeadKeys(any(), any(), anyInt());
@@ -3256,11 +3256,11 @@ class OutboxRelayWorkerTests {
     assertThat(delivered.subList(0, 2)).containsExactlyInAnyOrder(1L, 2L);
     assertThat(delivered.subList(2, 4)).containsExactlyInAnyOrder(3L, 4L);
     verify(repository)
-        .claimByPriority(any(), eq("b"), eq(""), eq(""), eq(2), anyInt(), anyInt(), anyInt());
+        .claimByPriority(any(), eq("b"), eq(""), eq(""), eq(2), anyInt(), anyInt());
     relay(); // nothing HIGH is left: the LOW key, from the LOW class's own cursor
     assertThat(delivered).hasSize(5).endsWith(5L);
     verify(repository, never())
-        .claimByPriority(any(), any(), any(), eq("m"), anyInt(), anyInt(), anyInt(), anyInt());
+        .claimByPriority(any(), any(), any(), eq("m"), anyInt(), anyInt(), anyInt());
   }
 
   /** A row another pod holds locked is not in the answer: nothing is leased for it, no harm. */
@@ -3288,7 +3288,7 @@ class OutboxRelayWorkerTests {
     Object[] stoppedAtM = new Object[7];
     stoppedAtM[6] = "m";
     when(repository.claimByPriority(
-            any(), any(), any(), any(), anyInt(), anyInt(), anyInt(), anyInt()))
+            any(), any(), any(), any(), anyInt(), anyInt(), anyInt()))
         .thenReturn(Collections.singletonList(stoppedAtM))
         .thenReturn(Collections.singletonList(new Object[7]));
 
@@ -3299,7 +3299,7 @@ class OutboxRelayWorkerTests {
     assertThat(first.concurrentFull()).isTrue();
     assertThat(second.concurrentFull()).isFalse();
     verify(repository)
-        .claimByPriority(any(), eq(""), eq(""), eq("m"), anyInt(), anyInt(), anyInt(), anyInt());
+        .claimByPriority(any(), eq(""), eq(""), eq("m"), anyInt(), anyInt(), anyInt());
   }
 
   /**
@@ -3335,7 +3335,6 @@ class OutboxRelayWorkerTests {
             any(),
             any(),
             eq(2 * OutboxRelayWorker.SKIP_WINDOW),
-            eq(OutboxPriorityTurns.steps(2 * OutboxRelayWorker.SKIP_WINDOW)),
             anyInt(),
             anyInt());
   }
@@ -3361,6 +3360,11 @@ class OutboxRelayWorkerTests {
         .receiver(any());
   }
 
+  /** Waits {@code millis} - a send that holds its slot that long. */
+  private static void hold(long millis) throws InterruptedException {
+    assertThat(new CountDownLatch(1).await(millis, TimeUnit.MILLISECONDS)).isFalse();
+  }
+
   /** A CONCURRENT row of its own key to a destination. */
   private OutboxEvent to(long id, String destination) {
     OutboxEvent row = concurrent(id, "key-" + id);
@@ -3380,7 +3384,7 @@ class OutboxRelayWorkerTests {
               sent.add(row.getId());
               if (row.getDestination().startsWith("h/")) {
                 if (slowly) {
-                  Thread.sleep(40);
+                  hold(40);
                 }
                 throw LATE;
               }
@@ -3465,7 +3469,7 @@ class OutboxRelayWorkerTests {
     assertThat(untouched(second)).isTrue();
     assertThat(untouched(third)).isTrue();
 
-    Thread.sleep(20); // the send held its slot past slower-than
+    hold(20); // the send held its slot past slower-than
     answer.countDown();
     idle(lane, 2);
     assertThat(first.getAttempts()).isEqualTo(1);
@@ -3655,7 +3659,6 @@ class OutboxRelayWorkerTests {
             any(),
             any(),
             eq(2 * OutboxRelayWorker.SKIP_WINDOW),
-            anyInt(),
             anyInt(),
             anyInt());
   }

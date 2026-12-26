@@ -242,10 +242,12 @@ class OutboxPriorityTurnsTests {
   }
 
   @Test
-  void theStepBound_followsTheRowsAskedFor_andHasAFloor() {
-    assertThat(OutboxPriorityTurns.steps(1)).isEqualTo(200);
-    assertThat(OutboxPriorityTurns.steps(64)).isEqualTo(256);
-    assertThat(OutboxPriorityTurns.steps(640)).isEqualTo(2_560);
+  void theStepBound_isTheStatementsOwn_fourKeysARowAskedFor_andNeverFewerThan200() {
+    assertThat(OutboxPriorityClaimSql.STEPS_PER_ROW).isEqualTo(4);
+    assertThat(OutboxPriorityClaimSql.STEP_FLOOR).isEqualTo(200);
+    assertThat(OutboxPriorityClaimSql.CLAIM)
+        .contains("greatest(200, cast(:limit as integer) * 4)")
+        .doesNotContain(":steps");
   }
 
   /**
@@ -257,7 +259,7 @@ class OutboxPriorityTurnsTests {
     String nearTheEndOfThePlane = "\uFF61";
     String beyondThePlane = "\uD800\uDC00";
 
-    assertThat(nearTheEndOfThePlane.compareTo(beyondThePlane)).isPositive();
+    assertThat(nearTheEndOfThePlane).isGreaterThan(beyondThePlane);
     assertThat(OutboxPriorityTurns.compare(nearTheEndOfThePlane, beyondThePlane)).isNegative();
     assertThat(OutboxPriorityTurns.compare(beyondThePlane, nearTheEndOfThePlane)).isPositive();
     assertThat(OutboxPriorityTurns.compare("hub:a", "hub:a")).isZero();

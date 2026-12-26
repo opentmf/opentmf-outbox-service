@@ -39,12 +39,6 @@ final class OutboxPriorityTurns {
   static final int NORMAL = 2;
   static final int LOW = 3;
 
-  /** A class's walk reads at most this many keys per row asked for, and never fewer than... */
-  static final int STEPS_PER_ROW = 4;
-
-  /** ...this many: stepping over one key costs about four index descents. */
-  static final int STEP_FLOOR = 200;
-
   private static final int WHOLE = 100;
 
   /** One row the claim returned: the walk that picked it, its place, a keyed head's key place. */
@@ -66,11 +60,6 @@ final class OutboxPriorityTurns {
   OutboxPriorityTurns(OutboxProperties.Priority.ReservedShare reserved) {
     share[NORMAL] = reserved.getNormal();
     share[LOW] = reserved.getLow();
-  }
-
-  /** The keys a class's walk reads at most, for a claim of {@code limit} rows. */
-  static int steps(int limit) {
-    return Math.max(STEP_FLOOR, limit * STEPS_PER_ROW);
   }
 
   String cursor(int walk) {

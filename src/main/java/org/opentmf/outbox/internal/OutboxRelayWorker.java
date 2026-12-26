@@ -496,7 +496,6 @@ class OutboxRelayWorker {
             turns.cursor(OutboxPriorityTurns.NORMAL),
             turns.cursor(OutboxPriorityTurns.LOW),
             limit,
-            OutboxPriorityTurns.steps(limit),
             turns.owed(OutboxPriorityTurns.NORMAL),
             turns.owed(OutboxPriorityTurns.LOW))) {
       if (row[0] != null) {
@@ -614,12 +613,8 @@ class OutboxRelayWorker {
       List<Leased> run = new ArrayList<>();
       run.add(head);
       for (OutboxEvent row : chosen.getOrDefault(head.event.getId(), List.of())) {
-        OutboxPublisher publisher = locked.contains(row.getId()) ? route(row) : null;
-        if (publisher == null || pausedHere(publisher, row)) {
-          break;
-        }
-        Leased behind = lease(row, publisher, Lane.CONCURRENT, now);
-        if (limitedHere(behind.receiver)) {
+        Leased behind = locked.contains(row.getId()) ? leaseBehind(row, now) : null;
+        if (behind == null) {
           break;
         }
         run.add(behind);
@@ -627,6 +622,19 @@ class OutboxRelayWorker {
       runs.add(List.copyOf(run));
     }
     return runs;
+  }
+
+  /**
+   * A locked row behind its key's head, leased like it - or null, and the run ends before it: it
+   * has no publisher, its transport is paused here, or its receiver is limited here.
+   */
+  private Leased leaseBehind(OutboxEvent row, OffsetDateTime now) {
+    OutboxPublisher publisher = route(row);
+    if (publisher == null || pausedHere(publisher, row)) {
+      return null;
+    }
+    Leased behind = lease(row, publisher, Lane.CONCURRENT, now);
+    return limitedHere(behind.receiver) ? null : behind;
   }
 
   /** A row behind its key's head that a run may take: due, unleased, never sent under way. */

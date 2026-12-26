@@ -2,6 +2,7 @@ package org.opentmf.outbox;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import jakarta.validation.ConstraintViolation;
 import jakarta.validation.Validation;
 import jakarta.validation.Validator;
 import java.time.Duration;
@@ -237,7 +238,7 @@ class OutboxPropertiesTests {
     properties.getConcurrent().getSlowReceiver().setSlowerThan(slowerThan);
 
     assertThat(VALIDATOR.validate(properties))
-        .extracting(violation -> violation.getMessage())
+        .extracting(ConstraintViolation::getMessage)
         .containsExactly(
             "opentmf.outbox.concurrent.slow-receiver.slower-than must be positive");
   }

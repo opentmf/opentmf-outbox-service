@@ -9,6 +9,7 @@ import javax.sql.DataSource;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.RowCallbackHandler;
 
 /**
  * The start-time check that the library's column changesets have been applied (1.12.0: changeset
@@ -45,12 +46,17 @@ final class OutboxSchemaCheck {
   private static final String UNDEFINED_COLUMN = "42703";
 
   /** A column a changeset adds, with the changeset and its statement. */
-  private record Probe(String column, String changeset, String statement) {}
+  /** A column's probe - a fixed statement that reads no row - and the changeset that adds it. */
+  private record Probe(String column, String sql, String changeset, String statement) {}
 
   private static final List<Probe> PROBES =
       List.of(
-          new Probe("key_token", CHANGESET, STATEMENT),
-          new Probe("priority", PRIORITY_CHANGESET, PRIORITY_STATEMENT));
+          new Probe("key_token", "select key_token from outbox limit 0", CHANGESET, STATEMENT),
+          new Probe(
+              "priority",
+              "select priority from outbox limit 0",
+              PRIORITY_CHANGESET,
+              PRIORITY_STATEMENT));
 
   /** The opt-in changelog of the priority classes' indexes (1.13.0). */
   static final String PRIORITY_CHANGELOG = "db/changelog/opentmf-outbox-priority.sql";
@@ -79,15 +85,14 @@ final class OutboxSchemaCheck {
       return checked;
     }
     Map<String, Boolean> found = new HashMap<>();
+    RowCallbackHandler eachIndex = row -> found.put(row.getString(1), row.getBoolean(2));
     try {
       new JdbcTemplate(dataSource)
           .query(
               "select c.relname, i.indisvalid from pg_index i"
                   + " join pg_class c on c.oid = i.indexrelid"
                   + " where i.indrelid = cast('outbox' as regclass)",
-              row -> {
-                found.put(row.getString(1), row.getBoolean(2));
-              });
+              eachIndex);
     } catch (DataAccessException ex) {
       log.warn(
           "Outbox priority index check not run - the probe failed; the start goes on", ex);
@@ -119,7 +124,7 @@ final class OutboxSchemaCheck {
     DataAccessException first = null;
     for (Probe probe : PROBES) {
       try {
-        jdbc.execute("select " + probe.column() + " from outbox limit 0");
+        jdbc.execute(probe.sql());
       } catch (DataAccessException ex) {
         if (!undefinedColumn(ex)) {
           log.warn(
