@@ -2262,10 +2262,13 @@ Accepted survivors, each reviewed:
 | `OutboxRelayWorker.renew` | a lapsed ORDERED row's `return true` → `false` | Harmless: the booking then renews the NEXT row one turn early - nothing is sent out of turn, and the lapsed row is still counted, never sent |
 | `OutboxSendHeartbeat.finished` | removed `unlock` | Equivalent: a finished row leaves the sending set and is never locked by the heartbeat again |
 | `OutboxHttpClients` | the Jetty and Reactor branches (no coverage); the clients' read timeouts; `present` → false | Neither client is on the unit-test classpath, by design; Apache's (picked here since 1.12.0) and the JDK's connect timeouts are the stalled-connect cells of `OutboxHttpClientsTests`, their read timeouts the suite's F4 on both clients |
+| `OutboxSlowReceivers` (1.13.0) | `succeeded` / `endUnlessHeardSince` returning true; `failed`'s `failures > 0` boundary | Log-only: the return value decides the WARN line and a recount of the gauge, which counts the same receivers again |
+| `OutboxSlowReceivers` (1.13.0) | `heardSince` / `endUnlessHeardSince` `>` vs `>=`; `forgetTheSilent` `<=` vs `<` | Equivalent: the two differ only when a receiver was heard of at the very nanosecond the silence ends, or with exactly 1,000 receivers kept |
 
 `NO_COVERAGE` entries (the Kafka publisher bean method) are exercised by the
 Testcontainers ITs, which the posture deliberately keeps out of PIT (unit tests
-only); the other auto-configuration bean methods are covered by
+only) - so is the whole of `OutboxSchemaCheck`, whose every refusal
+`OutboxSchemaCheckIT` asserts against a real database; the other auto-configuration bean methods are covered by
 `KafkaLessStartupTests` since 1.2.1, and the ops controller's mutants are all
 killed by `OutboxOpsRoutingTests` since 1.7.0.
 
