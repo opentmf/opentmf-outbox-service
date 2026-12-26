@@ -190,6 +190,13 @@ public class OutboxProperties {
     return claimPause.max == null || positive(claimPause.max);
   }
 
+  /** Zero would call every failure slow - and limit a receiver that only refuses at once. */
+  @AssertTrue(message = "opentmf.outbox.concurrent.slow-receiver.slower-than must be positive")
+  public boolean isSlowReceiverSlowerThanPositive() {
+    Duration slowerThan = concurrent.slowReceiver.slowerThan;
+    return slowerThan == null || positive(slowerThan);
+  }
+
   /** A set HTTP read timeout must end before the send bound - or a hung call outlives its lease. */
   @AssertTrue(
       message =
@@ -470,5 +477,35 @@ public class OutboxProperties {
      * exceed the claim's room, so with a full lane a run shrinks back to its head.
      */
     @Positive private int keyRun = 8;
+
+    /** The slow-receiver limit ({@code opentmf.outbox.concurrent.slow-receiver.*}, 1.13.0). */
+    @Valid private final SlowReceiver slowReceiver = new SlowReceiver();
+  }
+
+  /**
+   * A receiver whose sends fail only after holding their send slot for long - it hangs, or it
+   * answers its error late - may hold ONE of the pod's CONCURRENT slots, so its backlog does not
+   * take the slots of the receivers that answer (1.13.0). Per pod and per receiver, for
+   * publishers that name one ({@link org.opentmf.outbox.OutboxPublisher#receiver}: the library's
+   * HTTP publisher names the address's origin, its Kafka publisher none). The rows over the limit
+   * are not leased and not attempted: they stay due, in their key's order, and pay no attempt.
+   * Every successful send to the receiver doubles the slots it may hold; with all of them the
+   * limit is gone. A slow failure meanwhile puts it back to one.
+   */
+  @Getter
+  @Setter
+  public static class SlowReceiver {
+
+    /**
+     * Sends to one receiver in a row that failed slowly, with no successful send between them,
+     * that limit it to one slot. 0 = never (the lane as up to 1.12.0). Default 3.
+     */
+    @PositiveOrZero private int afterFailures = 3;
+
+    /**
+     * How long a failed send held its slot to count as slow. A receiver that refuses at once
+     * holds no slot and is never limited. Default 1s.
+     */
+    @NotNull private Duration slowerThan = Duration.ofSeconds(1);
   }
 }

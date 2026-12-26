@@ -4,6 +4,7 @@ import static java.util.stream.Collectors.joining;
 import static java.util.stream.Collectors.toMap;
 import static org.awaitility.Awaitility.await;
 
+import io.micrometer.core.instrument.MeterRegistry;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -17,10 +18,10 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 import org.awaitility.core.ConditionTimeoutException;
-import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -315,12 +316,18 @@ class HttpIT {
    * slowly, one that never answers. Two pods, the CONCURRENT lane at its default eight slots each,
    * the library's default backoff, attempts and {@code send-timeout}. 2,000 rows for H, each on
    * its own key, are appended first, so they are due or backing off through the whole run.
-   * Receiver G answers at once; its rows are appended at 20 a second for two minutes, each on its
-   * own key, the keys of both receivers interleaved in key order. Pass: no G row waits from its
-   * append to its send longer than one sweep plus {@code send-timeout}. Read and printed: every G
-   * row's wait, the share of the send slots H's sends held, the attempts H's rows paid. After the
-   * window H's rows are cancelled (each once no relay holds it) and the invariants are checked as
-   * for every scenario.
+   * Receiver G - another origin: a receiver of its own - answers at once; its rows are appended at
+   * 20 a second for two minutes, each on its own key, the keys of both receivers interleaved in
+   * key order. Pass: no G row waits from its append to its send longer than one sweep plus {@code
+   * send-timeout}. Read and printed: every G row's wait, the share of the send slots H's sends
+   * held, the attempts H's rows paid. After the window H's rows are cancelled (each once no relay
+   * holds it) and the invariants are checked as for every scenario.
+   *
+   * <p>The slow-failing and the hanging case hold since the slow-receiver limit (1.13.0): after
+   * three sends in a row that failed only after holding their slots, H holds one slot a pod. Up
+   * to 1.12.0 H's sends held 99% of the 16 slots in both: of 2,401 G rows 2,385 waited past the
+   * bound with H failing slowly (p50 279 s, max 348 s), 2,376 with H hanging (p50 318 s, max
+   * 438 s).
    */
   @Test
   void f6_aRefusingReceiversBacklog_doesNotHoldAHealthyReceiversRows() {
@@ -329,20 +336,12 @@ class HttpIT {
 
   /** F6, H failing slowly: a 503 after 11 s, the lease (and so the bound) the default. */
   @Test
-  @Disabled(
-      "RED until its cure, OUTBOX-A-HANGING-RECEIVER-DOES-NOT-TAKE-THE-SLOTS-OF-THE-HEALTHY-ONES-1:"
-          + " measured 2026-12-11 (seed 345575947323687): H held 99% of the 16 slots, 2,385 of"
-          + " 2,401 G rows waited past 11 s (p50 279 s, max 348 s)")
   void f6_aSlowlyFailingReceiversBacklog_doesNotHoldAHealthyReceiversRows() {
     f6(F6Receiver.SLOW_FAILING);
   }
 
   /** F6, H never answering: the client's read timeout ends every send (bound 10 s). */
   @Test
-  @Disabled(
-      "RED until its cure, OUTBOX-A-HANGING-RECEIVER-DOES-NOT-TAKE-THE-SLOTS-OF-THE-HEALTHY-ONES-1:"
-          + " measured 2026-12-11 (seed 346002284193658): H held 99% of the 16 slots, 2,376 of"
-          + " 2,401 G rows waited past 11 s (p50 318 s, max 438 s)")
   void f6_aHangingReceiversBacklog_doesNotHoldAHealthyReceiversRows() {
     f6(F6Receiver.HANGING);
   }
@@ -357,12 +356,14 @@ class HttpIT {
     if (receiver.lease != null) {
       overrides.add("opentmf.outbox.lease=" + receiver.lease.toMillis() + "ms");
     }
+    overrides.addAll(f6Limit());
     try (Scenario s =
             Scenario.start(
                 "F6-receiver-" + receiver.name().toLowerCase(Locale.ROOT),
                 2,
                 on("apache", overrides.toArray(String[]::new)));
-        HttpReceiver http = new HttpReceiver()) {
+        HttpReceiver http = new HttpReceiver();
+        HttpReceiver healthy = new HttpReceiver()) {
       OutboxProperties properties = s.pod(0).bean(OutboxProperties.class);
       Duration readTimeout = properties.httpReadTimeout();
       // a send to H holds its slot until H answers or the client's read timeout ends it
@@ -383,7 +384,8 @@ class HttpIT {
       appender.scheduleAtFixedRate(
           () -> {
             int i = g.getAndIncrement();
-            gRows.add(s.pod(i % 2).append(row(http.url(f6Path(keys, i, "g")), "f6-g-" + i)));
+            String url = healthy.url(f6Path(keys, i, "g"));
+            gRows.add(s.pod(i % 2).append(row(url, "f6-g-" + i)));
           },
           0,
           1_000 / F6_G_RATE,
@@ -466,6 +468,238 @@ class HttpIT {
       }
       f.assertNone();
     }
+  }
+
+  /**
+   * The slow-receiver limit as a run asks for it: {@code -Dit.slow-receiver.after-failures=0}
+   * switches it off, which is the lane of 1.12.0 - the slow-failing, the hanging and the degraded
+   * case are then red. Nothing set: the library's default.
+   */
+  private static List<String> f6Limit() {
+    String afterFailures = System.getProperty("it.slow-receiver.after-failures");
+    return afterFailures == null
+        ? List.of()
+        : List.of("opentmf.outbox.concurrent.slow-receiver.after-failures=" + afterFailures);
+  }
+
+  /** How long F6's degraded receiver D mostly works before its outage, and how long that lasts. */
+  private static final Duration F6_D_WORKING = Duration.ofSeconds(30);
+
+  private static final Duration F6_D_OUTAGE = Duration.ofSeconds(45);
+
+  /**
+   * F6, a receiver that is degraded and not dead - what the slow-receiver limit (1.13.0) must not
+   * cost. Receiver D answers nine requests in ten at once and fails the tenth after 2 s; then,
+   * for 45 s, it fails every request after 5 s; then it answers every request at once. Receiver G
+   * answers at once throughout. Rows for both are appended at 20 a second each, every row on its
+   * own key, the keys interleaved. Two pods, eight slots each, the library's defaults. Pass:
+   *
+   * <ul>
+   *   <li>no G row waits longer than one sweep plus {@code send-timeout}, in any part of the run -
+   *       the limit coming and going does not show in G's wait;
+   *   <li>while D mostly works, none of ITS rows waits longer than that either: its slow failures
+   *       are too few in a row to limit it;
+   *   <li>in the outage both pods limit D, and from 15 s into it D holds one slot a pod;
+   *   <li>once D answers again, every row appended for it up to then is relayed within a minute
+   *       - the rows the limit left were never attempted and are due at once - and the limit is
+   *       gone on both pods.
+   * </ul>
+   */
+  @Test
+  void f6_aReceiverDegradedAndNotDead_keepsItsThroughput_andTheLimitDoesNotShowInGsWait() {
+    Duration sweep = Duration.ofSeconds(1);
+    List<String> overrides =
+        new ArrayList<>(
+            List.of(
+                "opentmf.outbox.sweep-interval=" + sweep.toMillis() + "ms",
+                "opentmf.outbox.send-timeout=" + F6_SEND_BOUND.toMillis() + "ms"));
+    overrides.addAll(f6Limit());
+    try (Scenario s =
+            Scenario.start(
+                "F6-receiver-degraded", 2, on("apache", overrides.toArray(String[]::new)));
+        HttpReceiver degraded = new HttpReceiver();
+        HttpReceiver healthy = new HttpReceiver()) {
+      AtomicBoolean outage = new AtomicBoolean();
+      AtomicBoolean recovered = new AtomicBoolean();
+      AtomicInteger dRequests = new AtomicInteger();
+      Answer late = new Answer(503, "", Duration.ofSeconds(2), false, Map.of());
+      Answer down = new Answer(503, "", Duration.ofSeconds(5), false, Map.of());
+      degraded.answerEndingWith(
+          "/d",
+          n -> {
+            if (outage.get()) {
+              return down;
+            }
+            return !recovered.get() && dRequests.incrementAndGet() % 10 == 0 ? late : Answer.ok();
+          });
+      Random keys = new Random(s.seed());
+      List<Long> dRows = new CopyOnWriteArrayList<>();
+      List<Long> gRows = new CopyOnWriteArrayList<>();
+      AtomicInteger appended = new AtomicInteger();
+      ScheduledExecutorService appender = Executors.newSingleThreadScheduledExecutor();
+      appender.scheduleAtFixedRate(
+          () -> {
+            int i = appended.getAndIncrement();
+            String d = degraded.url(f6Path(keys, i, "d"));
+            String g = healthy.url(f6Path(keys, i, "g"));
+            dRows.add(s.pod(i % 2).append(row(d, "f6-d-" + i)));
+            gRows.add(s.pod(i % 2).append(row(g, "f6-g-" + i)));
+          },
+          0,
+          1_000 / F6_G_RATE,
+          TimeUnit.MILLISECONDS);
+      Waits.deafly(F6_D_WORKING);
+      Instant outageFrom = Instant.now();
+      outage.set(true);
+      Waits.deafly(F6_D_OUTAGE.minusSeconds(2));
+      double limitedInTheOutage = f6Limited(s.pod(0)) + f6Limited(s.pod(1));
+      Waits.deafly(Duration.ofSeconds(2));
+      recovered.set(true);
+      outage.set(false);
+      Instant outageTo = Instant.now();
+      // D's backlog: every row appended for it up to its recovery
+      String backlog = "destination like '%/d' and created_on <= timestamptz '" + outageTo + "'";
+      Instant drainedAt = null;
+      try {
+        await()
+            .pollInterval(Duration.ofMillis(250))
+            .atMost(Duration.ofSeconds(90))
+            .until(() -> Scenario.count(backlog + " and relayed_on is null") == 0);
+        drainedAt = Instant.now();
+      } catch (ConditionTimeoutException ex) {
+        // the figure says how far it got
+      }
+      long backlogRows = Scenario.count(backlog);
+      long backlogLeft = Scenario.count(backlog + " and relayed_on is null");
+      Waits.deafly(Duration.ofSeconds(10)); // G's wait is watched past the limit's end too
+      appender.shutdown();
+      awaitQuietly(appender);
+      Findings f = s.finish(Duration.ofMinutes(3), Expect.strict().skipStarvation());
+      double limitedAtTheEnd = f6Limited(s.pod(0)) + f6Limited(s.pod(1));
+      // the figures
+      Duration bound = sweep.plus(F6_SEND_BOUND);
+      List<Duration> gWaits = f6Waits(gRows, "/g");
+      long gOver = gWaits.stream().filter(w -> w.compareTo(bound) > 0).count();
+      Map<Long, Instant> dCreated = createdOn(dRows);
+      List<Long> whileWorking =
+          dRows.stream()
+              .filter(id -> dCreated.get(id).isBefore(outageFrom.minusSeconds(1)))
+              .toList();
+      List<Duration> dWaits = f6Waits(whileWorking, "/d");
+      long dOver = dWaits.stream().filter(w -> w.compareTo(bound) > 0).count();
+      int dAtOnce = f6AtOnce("/d", outageFrom.plusSeconds(15), outageTo);
+      f.figure(
+          "G: %d rows; wait p50=%dms p99=%dms max=%dms; over the bound %dms: %d"
+              .formatted(
+                  gRows.size(),
+                  percentile(gWaits, 50).toMillis(),
+                  percentile(gWaits, 99).toMillis(),
+                  gWaits.get(gWaits.size() - 1).toMillis(),
+                  bound.toMillis(),
+                  gOver));
+      f.figure(
+          "D while it mostly worked: %d rows; wait p50=%dms p99=%dms max=%dms; over the bound: %d"
+              .formatted(
+                  whileWorking.size(),
+                  percentile(dWaits, 50).toMillis(),
+                  percentile(dWaits, 99).toMillis(),
+                  dWaits.get(dWaits.size() - 1).toMillis(),
+                  dOver));
+      f.figure(
+          ("D in its outage of %ds: pods limiting it %.0f of 2; its sends at once from 15 s in:"
+                  + " %d; requests %d")
+              .formatted(
+                  Duration.between(outageFrom, outageTo).toSeconds(),
+                  limitedInTheOutage,
+                  dAtOnce,
+                  degraded.hitsEndingWith("/d")));
+      f.figure(
+          "D after it: %d rows appended up to its recovery, %d left after 90 s; relayed %s"
+              .formatted(
+                  backlogRows,
+                  backlogLeft,
+                  drainedAt == null
+                      ? "not within 90 s"
+                      : Duration.between(outageTo, drainedAt).toMillis() + " ms after it")
+              + "; pods still limiting it at the end: %.0f".formatted(limitedAtTheEnd));
+      System.out.println("INVARIANTS: F6-DEGRADED " + String.join("; ", f.figures));
+      if (gOver > 0) {
+        f.add(
+            "F6",
+            "%d of %d G rows waited longer than %dms; the longest %dms"
+                .formatted(
+                    gOver,
+                    gWaits.size(),
+                    bound.toMillis(),
+                    gWaits.get(gWaits.size() - 1).toMillis()));
+      }
+      if (dOver > 0) {
+        f.add(
+            "F6",
+            "while D mostly worked, %d of %d of its rows waited longer than %dms; the longest %dms"
+                .formatted(
+                    dOver,
+                    dWaits.size(),
+                    bound.toMillis(),
+                    dWaits.get(dWaits.size() - 1).toMillis()));
+      }
+      if (limitedInTheOutage < 2) {
+        f.add("F6", "in D's outage %.0f of 2 pods limited it".formatted(limitedInTheOutage));
+      }
+      if (dAtOnce > 2) {
+        f.add("F6", "from 15 s into its outage D held %d slots at once, not 2".formatted(dAtOnce));
+      }
+      if (drainedAt == null || Duration.between(outageTo, drainedAt).toSeconds() > 60) {
+        f.add(
+            "F6",
+            "D's %d rows were not all relayed within a minute of its recovery (%d left after 90 s)"
+                .formatted(backlogRows, backlogLeft));
+      }
+      if (limitedAtTheEnd > 0) {
+        f.add("F6", "%.0f pods still limit D at the end".formatted(limitedAtTheEnd));
+      }
+      f.assertNone();
+    }
+  }
+
+  /** How many receivers the pod limits now: its {@code receivers.limited} gauge. */
+  private static double f6Limited(Pod pod) {
+    return pod.bean(MeterRegistry.class).get("opentmf.outbox.receivers.limited").gauge().value();
+  }
+
+  /** Each row's wait from its append to its first send, to paths ending so; sorted. */
+  private static List<Duration> f6Waits(List<Long> ids, String suffix) {
+    Map<Long, Instant> created = createdOn(ids);
+    Map<Long, Instant> firstSend = new HashMap<>();
+    for (Delivery d : Receiver.deliveries()) {
+      if (d.destination().endsWith(suffix)) {
+        firstSend.merge(d.rowId(), d.start(), (a, b) -> a.isBefore(b) ? a : b);
+      }
+    }
+    return ids.stream()
+        .map(id -> Duration.between(created.get(id), firstSend.getOrDefault(id, Instant.now())))
+        .sorted()
+        .toList();
+  }
+
+  /** The most sends to paths ending so that ran at once between two instants. */
+  private static int f6AtOnce(String suffix, Instant from, Instant to) {
+    List<Map.Entry<Instant, Integer>> edges = new ArrayList<>();
+    for (Delivery d : Receiver.deliveries()) {
+      if (d.destination().endsWith(suffix) && d.end().isAfter(from) && d.start().isBefore(to)) {
+        edges.add(Map.entry(d.start().isAfter(from) ? d.start() : from, 1));
+        edges.add(Map.entry(d.end().isBefore(to) ? d.end() : to, -1));
+      }
+    }
+    edges.sort(
+        Map.Entry.<Instant, Integer>comparingByKey().thenComparing(Map.Entry.comparingByValue()));
+    int atOnce = 0;
+    int most = 0;
+    for (Map.Entry<Instant, Integer> edge : edges) {
+      atOnce += edge.getValue();
+      most = Math.max(most, atOnce);
+    }
+    return most;
   }
 
   /** A path of its own per row; the random part first, so H's and G's keys interleave. */

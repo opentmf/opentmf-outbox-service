@@ -205,4 +205,50 @@ class OutboxPropertiesTests {
     properties.getPriority().getReservedShare().setNormal(100);
     assertThat(VALIDATOR.validate(properties)).hasSize(2); // above 99, and no room left
   }
+
+  /** The slow-receiver limit (1.13.0): on by default, three slow failures, slow is over 1 s. */
+  @Test
+  void theSlowReceiverLimit_isOnByDefault_afterThreeFailuresSlowerThanASecond() {
+    OutboxProperties.SlowReceiver limit = new OutboxProperties().getConcurrent().getSlowReceiver();
+
+    assertThat(limit.getAfterFailures()).isEqualTo(3);
+    assertThat(limit.getSlowerThan()).isEqualTo(Duration.ofSeconds(1));
+    assertThat(VALIDATOR.validate(new OutboxProperties())).isEmpty();
+  }
+
+  @Test
+  void theSlowReceiverLimit_isSwitchedOffByZero_andRefusesANegativeCount() {
+    OutboxProperties properties = new OutboxProperties();
+    properties.getConcurrent().getSlowReceiver().setAfterFailures(0);
+    assertThat(VALIDATOR.validate(properties)).isEmpty();
+
+    properties.getConcurrent().getSlowReceiver().setAfterFailures(-1);
+
+    assertThat(VALIDATOR.validate(properties))
+        .extracting(violation -> violation.getPropertyPath().toString())
+        .containsExactly("concurrent.slowReceiver.afterFailures");
+  }
+
+  /** Zero would call every failure slow - and limit a receiver that only refuses at once. */
+  @ParameterizedTest
+  @CsvSource({"PT0S", "PT-1S"})
+  void aSlowerThanThatIsNotPositive_isRefused(Duration slowerThan) {
+    OutboxProperties properties = new OutboxProperties();
+    properties.getConcurrent().getSlowReceiver().setSlowerThan(slowerThan);
+
+    assertThat(VALIDATOR.validate(properties))
+        .extracting(violation -> violation.getMessage())
+        .containsExactly(
+            "opentmf.outbox.concurrent.slow-receiver.slower-than must be positive");
+  }
+
+  @Test
+  void aMissingSlowerThan_isItsOwnNotNullConstraints() {
+    OutboxProperties properties = new OutboxProperties();
+    properties.getConcurrent().getSlowReceiver().setSlowerThan(null);
+
+    assertThat(VALIDATOR.validate(properties))
+        .extracting(violation -> violation.getPropertyPath().toString())
+        .containsExactly("concurrent.slowReceiver.slowerThan");
+  }
 }

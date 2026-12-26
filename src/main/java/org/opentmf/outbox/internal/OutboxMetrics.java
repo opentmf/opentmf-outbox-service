@@ -15,6 +15,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import lombok.extern.slf4j.Slf4j;
 import org.opentmf.outbox.OutboxPriority;
@@ -51,6 +52,10 @@ import org.springframework.context.event.EventListener;
  *       claims of the transport's rows are paused after failed sends in a row (1.11.0, {@code
  *       claim-pause}), else 0 - read in this pod, no database; one series per transport a
  *       publisher names, from its first pause; alert when it stays 1
+ *   <li>{@code opentmf.outbox.receivers.limited} - gauge, how many receivers this pod holds to
+ *       one CONCURRENT send slot after sends in a row that failed slowly (1.13.0, {@code
+ *       concurrent.slow-receiver}) - read in this pod, no database; 0 while every receiver
+ *       answers; alert when it stays above 0
  *   <li>{@code opentmf.outbox.relay.running} - gauge, 1 while this pod's relay runs, else 0 - read
  *       in this pod, no database; alert when it reads 0 in a running service (1.12.0: a relay that
  *       was stopped and is not running again)
@@ -81,6 +86,7 @@ class OutboxMetrics implements SmartLifecycle {
   static final String RELAY_LAG = "opentmf.outbox.relay-lag";
   static final String METRICS_AGE = "opentmf.outbox.metrics-age";
   static final String CLAIMS_PAUSED = "opentmf.outbox.claims.paused";
+  static final String RECEIVERS_LIMITED = "opentmf.outbox.receivers.limited";
   static final String RELAY_RUNNING = "opentmf.outbox.relay.running";
   static final String RELAYED = "opentmf.outbox.relayed";
   static final String DROPPED = "opentmf.outbox.dropped";
@@ -136,6 +142,7 @@ class OutboxMetrics implements SmartLifecycle {
   private final AtomicReference<Snapshot> snapshot = new AtomicReference<>(Snapshot.NONE);
   private final AtomicReference<Instant> lastRefreshed = new AtomicReference<>();
   private final Map<String, AtomicBoolean> claimsPaused = new ConcurrentHashMap<>();
+  private final AtomicInteger receiversLimited = new AtomicInteger();
   private final AtomicReference<ScheduledExecutorService> refresher = new AtomicReference<>();
 
   /** NEW until the first start or stop; STOPPED between runs; DESTROYED for good. */
@@ -187,6 +194,10 @@ class OutboxMetrics implements SmartLifecycle {
     Gauge.builder(METRICS_AGE, this, OutboxMetrics::metricsAgeSeconds)
         .baseUnit("seconds")
         .description("Seconds since the outbox gauges were last refreshed successfully")
+        .register(registry);
+    Gauge.builder(RECEIVERS_LIMITED, receiversLimited, AtomicInteger::get)
+        .description(
+            "Receivers this pod holds to one CONCURRENT send slot after slow failures in a row")
         .register(registry);
     for (String rowState : new String[] {OutboxPruned.RELAYED, OutboxPruned.CANCELLED}) {
       pruned(rowState); // both series from the start: a dashboard reads 0, not "no data"
@@ -428,6 +439,11 @@ class OutboxMetrics implements SmartLifecycle {
               return flag;
             })
         .set(paused);
+  }
+
+  /** How many receivers this pod limits to one send slot now (the slow-receiver limit, 1.13.0). */
+  public void receiversLimited(int receivers) {
+    receiversLimited.set(receivers);
   }
 
   /** Books one DROP exhaustion: the per-destination dropped counter (never the relayed one). */

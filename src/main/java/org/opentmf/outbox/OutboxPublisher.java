@@ -201,6 +201,24 @@ public interface OutboxPublisher {
     return true;
   }
 
+  /**
+   * The receiver this row's send goes to - for the slow-receiver limit of the CONCURRENT lane
+   * (1.13.0, {@code opentmf.outbox.concurrent.slow-receiver.*}): once a pod's sends to one
+   * receiver have failed {@code after-failures} times in a row, each only after holding its send
+   * slot longer than {@code slower-than}, that receiver's rows hold ONE slot of the pod - its
+   * other rows wait, not leased and not attempted, and the other receivers keep the slots - until
+   * its sends succeed again. Name what answers, or hangs, TOGETHER: the library's HTTP publisher
+   * names the address's origin (scheme, host and port); its Kafka publisher names none - the
+   * claim pause covers a broker out of reach. Asked for CONCURRENT rows only; a publisher that
+   * names none is never limited, as up to 1.12.0.
+   *
+   * @return a name, one per receiver - it is logged when the receiver is limited - or {@code
+   *     null}: this row's sends never limit a receiver (the default)
+   */
+  default String receiver(OutboxEvent event) {
+    return null;
+  }
+
   /** The exhaustion outcome for this row; the library default is {@link ExhaustionOutcome#PARK}. */
   default ExhaustionOutcome onExhausted(OutboxEvent event) {
     return ExhaustionOutcome.PARK;
