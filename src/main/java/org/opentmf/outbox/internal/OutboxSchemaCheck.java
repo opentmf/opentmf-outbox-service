@@ -45,8 +45,10 @@ final class OutboxSchemaCheck {
   /** PostgreSQL's SQLSTATE for {@code undefined_column}. */
   private static final String UNDEFINED_COLUMN = "42703";
 
-  /** A column a changeset adds, with the changeset and its statement. */
-  /** A column's probe - a fixed statement that reads no row - and the changeset that adds it. */
+  /**
+   * A column a changeset adds: its probe - a fixed statement that reads no row - with the
+   * changeset and its statement.
+   */
   private record Probe(String column, String sql, String changeset, String statement) {}
 
   private static final List<Probe> PROBES =
