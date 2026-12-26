@@ -389,6 +389,31 @@ class OutboxSchemaCheckIT {
         .doesNotContain("ix_outbox_priority_keyed", "ix_outbox_priority_since");
   }
 
+  /**
+   * The likely mistake of a hand: the claim index of changeset 008 says "open" with the same three
+   * columns in another order. The planner then proves nothing from the class claim's text, and the
+   * index is never read: the start names it.
+   */
+  @Test
+  void theClassesOn_anIndexThatSaysOpenInAnotherOrder_isNamedInOneWarning() throws Exception {
+    start(true, "validate", WITH_THE_CLASS_INDEXES, false).close();
+    sql(
+        url,
+        "drop index ix_outbox_priority_keyed",
+        "create index ix_outbox_priority_keyed on outbox ((case priority when 'HIGH' then 1 when"
+            + " 'LOW' then 3 else 2 end), ordering_key, id) include (priority) where lane ="
+            + " 'CONCURRENT' and ordering_key is not null and coalesce(relayed_on, cancelled_on,"
+            + " parked_on) is null");
+
+    List<String> warnings = warningsOfAStartWithTheClasses();
+
+    assertThat(warnings).hasSize(1);
+    assertThat(warnings.get(0))
+        .contains("ix_outbox_priority_keyed differs from the library's")
+        .contains("COALESCE(relayed_on, cancelled_on, parked_on)")
+        .contains("coalesce(parked_on, cancelled_on, relayed_on) is null");
+  }
+
   /** The indexes the changelog builds are the ones the check expects: no word about them. */
   @Test
   void theClassesOn_theChangelogsOwnIndexes_startWithoutAWarning() {

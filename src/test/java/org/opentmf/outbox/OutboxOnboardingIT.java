@@ -563,24 +563,45 @@ class OutboxOnboardingIT {
   }
 
   /**
-   * An index of 010's name that does not serve the lookup is not its index - other columns, or the
-   * id only included and so not in order: 010 builds its own.
+   * An index of 010's name that does not serve the lookup is not its index - other columns, the id
+   * only included and so not in order, or a part of the rows: 010 builds its own.
    */
   @ParameterizedTest
   @ValueSource(
       strings = {
         "(aggregate_id, aggregate_type, id)",
-        "(aggregate_type, aggregate_id) include (id)"
+        "(aggregate_type, aggregate_id) include (id)",
+        "(aggregate_type, aggregate_id, lower(event_type)) include (id)",
+        "(aggregate_type, aggregate_id, id) where relayed_on is null"
       })
   void anotherIndexOfTheAggregateIndexsName_010BuildsItsOwn(String columns) throws Exception {
-    String url = freshDatabase("other010" + (columns.contains("include") ? "included" : "order"));
+    String url = freshDatabase("other010x" + Integer.toHexString(columns.hashCode()));
     liquibaseUpdate(url, LIBRARY_CHANGELOG, releasedChangelogRoot(RELEASED_1_11_0_CHANGELOG));
     execute(url, "create index ix_outbox_aggregate on outbox " + columns);
 
     liquibaseUpdate(url, LIBRARY_CHANGELOG);
 
     assertThat(indexDefinition(url, "ix_outbox_aggregate"))
-        .contains("(aggregate_type, aggregate_id, id)");
+        .endsWith("(aggregate_type, aggregate_id, id)");
+    assertThat(changelogRows(url)).containsEntry("010-outbox-aggregate-lookup", "EXECUTED");
+  }
+
+  /** 010's own index, INVALID - a concurrent build that failed: 010 drops it and builds it. */
+  @Test
+  void theAggregateIndexInvalid_010BuildsItAgain() throws Exception {
+    String url = freshDatabase("invalid010");
+    liquibaseUpdate(url, LIBRARY_CHANGELOG, releasedChangelogRoot(RELEASED_1_11_0_CHANGELOG));
+    execute(
+        url,
+        "create index ix_outbox_aggregate on outbox (aggregate_type, aggregate_id, id)",
+        "update pg_index set indisvalid = false"
+            + " where indexrelid = cast('ix_outbox_aggregate' as regclass)");
+    long built = number(url, AGGREGATE_INDEX_ID);
+
+    liquibaseUpdate(url, LIBRARY_CHANGELOG);
+
+    assertThat(number(url, AGGREGATE_INDEX_ID)).isNotEqualTo(built);
+    assertThat(invalidIndexes(url)).isZero();
     assertThat(changelogRows(url)).containsEntry("010-outbox-aggregate-lookup", "EXECUTED");
   }
 

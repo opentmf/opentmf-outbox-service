@@ -269,7 +269,7 @@ comment on column outbox.key_token is 'Minted per row at booking; part of the x-
 
 --changeset opentmf-outbox:010-outbox-aggregate-lookup runInTransaction:false
 --preconditions onFail:MARK_RAN onError:HALT onFailMessage:ix_outbox_aggregate is there already, valid and over the same columns - changeset 010 marked ran, the index stays as it is.
---precondition-sql-check expectedResult:0 SELECT count(*) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE i.indrelid = to_regclass('outbox') AND c.relname = 'ix_outbox_aggregate' AND i.indisvalid AND i.indpred IS NULL AND array_length(i.indoption, 1) = 3 AND (SELECT string_agg(a.attname, ',' ORDER BY k.pos) FROM unnest(i.indkey) WITH ORDINALITY AS k(attnum, pos) JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum) = 'aggregate_type,aggregate_id,id'
+--precondition-sql-check expectedResult:0 SELECT count(*) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE i.indrelid = to_regclass('outbox') AND c.relname = 'ix_outbox_aggregate' AND i.indisvalid AND i.indpred IS NULL AND i.indexprs IS NULL AND i.indnkeyatts = 3 AND (SELECT string_agg(a.attname, ',' ORDER BY k.pos) FROM unnest(i.indkey) WITH ORDINALITY AS k(attnum, pos) JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum) = 'aggregate_type,aggregate_id,id'
 -- 1.11.1: ix_outbox_aggregate - a service's lookup of an aggregate's rows ("the newest row of this
 -- aggregate", "its newest row above this id") reads the index's end for the pair instead of walking
 -- the primary key back over every newer row - every row of the table for an aggregate not written

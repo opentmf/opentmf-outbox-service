@@ -6,6 +6,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import javax.sql.DataSource;
@@ -66,20 +67,41 @@ final class OutboxSchemaCheck {
   /** The opt-in changelog of the priority classes' indexes (1.13.0). */
   static final String PRIORITY_CHANGELOG = "db/changelog/opentmf-outbox-priority.sql";
 
+  /** What every index of the priority classes says of its rows. */
+  private static final String LANE = "lane = 'CONCURRENT'";
+
   /**
-   * What an index is made of, as the catalog's tables say it - never PostgreSQL's rendering of the
-   * definition, which may differ between its versions: the columns in order, the first {@code
-   * keys} of them the key ({@code (expression)} for one that is no plain column), whether it is
-   * unique and whether it is partial.
+   * An index as the changelog builds it, none of them unique: its columns in order - {@code
+   * (expression)} for one that is no plain column - the first {@code keys} of them the key, and
+   * what its condition says. Of the condition only these parts are looked for, whatever the case,
+   * the white space and the parentheses: how PostgreSQL renders the rest may differ between its
+   * versions. The argument order of the coalesce is one of them: the planner proves the condition
+   * from the claim's text, and does not from another order.
    */
-  private record Shape(String columns, int keys, boolean unique, boolean partial) {}
+  private record Shape(String columns, int keys, List<String> where) {
+
+    boolean fits(Index found) {
+      String condition = folded(found.condition());
+      return columns.equals(found.columns())
+          && keys == found.keys()
+          && !found.unique()
+          && where.stream()
+              // the lane's column is rendered with a cast: its value tells
+              .map(part -> part.equals(LANE) ? "= 'CONCURRENT'" : part)
+              .allMatch(part -> condition.contains(folded(part)));
+    }
+
+    private static String folded(String text) {
+      return text == null ? "" : text.toLowerCase(Locale.ROOT).replaceAll("[\\s()]", "");
+    }
+  }
 
   /** The indexes the claim and the gauges by priority class read: that changelog's four. */
   private static final Map<String, Shape> PRIORITY_SHAPES = priorityShapes();
 
   static final Set<String> PRIORITY_INDEXES = PRIORITY_SHAPES.keySet();
 
-  /** The four indexes' names, validity and shape; the definition is for the reader of a line. */
+  /** The table's indexes; the whole definition is for the reader of a line, never compared. */
   private static final String PRIORITY_INDEX_QUERY =
       """
       select c.relname, i.indisvalid,
@@ -87,14 +109,20 @@ final class OutboxSchemaCheck {
                 from unnest(i.indkey) with ordinality as k(attnum, pos)
                 left join pg_attribute a
                   on a.attrelid = i.indrelid and a.attnum = k.attnum and k.attnum <> 0),
-             i.indnkeyatts, i.indisunique, i.indpred is not null,
+             i.indnkeyatts, i.indisunique, pg_get_expr(i.indpred, i.indrelid),
              pg_get_indexdef(i.indexrelid)
         from pg_index i join pg_class c on c.oid = i.indexrelid
        where i.indrelid = cast('outbox' as regclass)
       """;
 
   /** An index of the outbox table. */
-  private record Index(boolean valid, Shape shape, String definition) {}
+  private record Index(
+      boolean valid,
+      String columns,
+      int keys,
+      boolean unique,
+      String condition,
+      String definition) {}
 
   private OutboxSchemaCheck() {}
 
@@ -102,12 +130,35 @@ final class OutboxSchemaCheck {
     Map<String, Shape> shapes = new LinkedHashMap<>();
     shapes.put(
         "ix_outbox_priority_keyed",
-        new Shape("(expression), ordering_key, id, priority", 3, false, true));
+        new Shape(
+            "(expression), ordering_key, id, priority",
+            3,
+            List.of(
+                LANE,
+                "ordering_key is not null",
+                "coalesce(parked_on, cancelled_on, relayed_on) is null")));
     shapes.put(
-        "ix_outbox_priority_unkeyed", new Shape("(expression), id, priority", 2, false, true));
+        "ix_outbox_priority_unkeyed",
+        new Shape(
+            "(expression), id, priority",
+            2,
+            List.of(
+                LANE,
+                "ordering_key is null",
+                "coalesce(parked_on, cancelled_on, relayed_on) is null")));
     shapes.put(
-        "ix_outbox_priority_since", new Shape("(expression), (expression)", 2, false, true));
-    shapes.put("ix_outbox_priority_parked", new Shape("priority", 1, false, true));
+        "ix_outbox_priority_since",
+        new Shape(
+            "(expression), (expression)",
+            2,
+            List.of(LANE, "coalesce(cancelled_on, parked_on, relayed_on) is null")));
+    shapes.put(
+        "ix_outbox_priority_parked",
+        new Shape(
+            "priority",
+            1,
+            List.of(
+                LANE, "parked_on is not null", "relayed_on is null", "cancelled_on is null")));
     return Collections.unmodifiableMap(shapes);
   }
 
@@ -134,8 +185,10 @@ final class OutboxSchemaCheck {
                 row.getString(1),
                 new Index(
                     row.getBoolean(2),
-                    new Shape(
-                        row.getString(3), row.getInt(4), row.getBoolean(5), row.getBoolean(6)),
+                    row.getString(3),
+                    row.getInt(4),
+                    row.getBoolean(5),
+                    row.getString(6),
                     row.getString(7)));
     try {
       new JdbcTemplate(dataSource).query(PRIORITY_INDEX_QUERY, eachIndex);
@@ -164,16 +217,18 @@ final class OutboxSchemaCheck {
   }
 
   private static void warnOfAnotherShape(String name, Shape shape, Index found) {
-    if (!shape.equals(found.shape())) {
+    if (!shape.fits(found)) {
       log.warn(
-          "Outbox index {} is not the one {} builds, and the claim by priority class may read the"
-              + " whole backlog. Found: {}. The changelog builds: columns {} (the first {} are the"
-              + " key), not unique, partial. Drop it and build it with the changelog's statement.",
+          "Outbox index {} differs from the library's, and the claim by priority class may read the"
+              + " whole backlog. Found: {}. {} builds: columns {} (the first {} are the key), not"
+              + " unique, only the rows where {}. Drop it and build it with the changelog's"
+              + " statement.",
           name,
-          PRIORITY_CHANGELOG,
           found.definition(),
+          PRIORITY_CHANGELOG,
           shape.columns(),
-          shape.keys());
+          shape.keys(),
+          String.join(" and ", shape.where()));
     }
   }
 

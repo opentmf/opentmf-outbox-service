@@ -17,9 +17,10 @@ next one tries again.
   share.** `OutboxAppend.withPriority(OutboxPriority)` gives a row its class - `HIGH`, `NORMAL` or
   `LOW`; none is `NORMAL` - stored in the new nullable column `priority` (changeset
   `011-outbox-priority`: no default, no rewrite, no index) and never changed.
-  **Off by default, and then nothing changes:** with `opentmf.outbox.priority.enabled=false` the
-  relay runs the claim statements of 1.12.0, their text unchanged, and a class is stored and not
-  read. With it `true` the CONCURRENT lane's claim serves `HIGH` first, then `NORMAL`, then `LOW`,
+  **Off by default:** with `opentmf.outbox.priority.enabled=false` a class is stored and not read,
+  and the relay runs the claim statements of 1.12.0, their text unchanged - except while a
+  receiver is limited (below, on by default) or a transport paused: the claims then read past the
+  rows they leave with statements of their own. With it `true` the CONCURRENT lane's claim serves `HIGH` first, then `NORMAL`, then `LOW`,
   and keeps `priority.reserved-share.normal` percent (default 20) of the claimed rows for `NORMAL`
   and `priority.reserved-share.low` percent (default 10) for `LOW` while they have rows due - over
   consecutive claims, so a claim with room for one row gives `LOW` every tenth row. No class
@@ -35,8 +36,8 @@ next one tries again.
   start is refused, naming each. A service that does not switch on includes nothing and pays for
   no index. A service with a large table may build the four itself while it runs and switch on at
   a later start: README "Priority classes" has the steps and the statements, and over four valid
-  indexes the opt-in changelog is marked ran and rebuilds none. An index of the right name and of
-  other columns is named in one WARN at the start.
+  indexes the opt-in changelog is marked ran and rebuilds none. An index of the right name that
+  differs from the library's is named in one WARN at the start.
   **Limits, all in README "Priority classes":** the CONCURRENT lane only - an ORDERED row is sent
   in `id` order whatever its class (one WARN per pod says so; the library's Kafka publisher is
   ORDERED unless `opentmf.outbox.kafka.lane=CONCURRENT`); the class orders the claims, so a row
@@ -117,7 +118,11 @@ next one tries again.
   read from the first one on every claim: a backlog of them larger than the skip window (ten
   times the claim's room) hid every other CONCURRENT row of the pod until its rows had been due
   for `claim-pause.max` (1 minute by default). The claims now read on from where the last one
-  got, as they always did for keys. Rows with a key, and the ORDERED lane, are not touched.
+  got, as they always did for keys. **The order of a paused pod's claims changes with it:** rows
+  with a key are taken in key order from the cursor and take turns with the rows without one, where
+  both were taken in `id` order. A key's own rows keep their order. Such a claim reads up to ten
+  times its room of EACH kind, where it read that of both together, but 1,000 rows in all at most
+  (twice its room when that is more). The ORDERED lane is not touched.
 - **Changeset `010-outbox-aggregate-lookup` (1.12.0) no longer drops an index that is already
   there.** For a large table README advised to build `ix_outbox_aggregate` out of band before the
   upgrade, but the changeset dropped it and built it again at the start. Over a valid index of the

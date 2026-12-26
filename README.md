@@ -431,7 +431,14 @@ sequenceDiagram
   ONE statement that tries every candidate
   key's advisory lock, ONE re-check, ONE stamp per distinct lease length
   (usually one), and the commit. 1.5.x paid a lock statement per key and a
-  flushed update per row on the relay thread.
+  flushed update per row on the relay thread. **While the pod leaves rows** - a
+  transport is paused or a receiver limited (1.13.0) - a claim costs more: up to
+  five reads before the key locks (the keys, the head-key read, the keys' wrap,
+  the rows without a key and their wrap; one with the priority classes on), and
+  it locks and loads, payloads included, up to 20 times its room of rows, 1,000
+  at most (twice the room when that is more), however few it takes. With large
+  payloads that is the memory to count on. A paused claim of 1.12.0 read 10
+  times its room, without a bound.
   - The ORDERED claim reads its batch from its own index in `id` order.
   - The CONCURRENT claim reads the keys in flight through the lease index. It
     steps from key to key through the keyed index, **round-robin from a
@@ -752,7 +759,7 @@ opentmf:
 | `claim-pause.after-failures` | `int` | `5` | Failed sends over one transport in a row (the publisher says the transport was out of reach), with no success between them, after which this pod leaves that transport's rows to the other pods (1.11.0; see "A pod whose transport is down"). `0` switches the pause off. |
 | `claim-pause.max` | `Duration` | `1m` | While paused, the pod takes one probe row: the first `backoff-base` after the pause, each next one twice as long after the one before, never longer apart than this. A paused transport's row due for longer than this is taken anyway - no pod is sending it. Positive (validated at boot). |
 | `concurrent.slow-receiver.after-failures` | `int` | `3` | Sends to one receiver in a row that failed slowly, with no successful send between them, after which that receiver's rows hold ONE CONCURRENT slot of this pod (1.13.0; see "A receiver that hangs or fails slowly"). `0` switches the limit off: the lane of 1.12.0. |
-| `concurrent.slow-receiver.slower-than` | `Duration` | `1s` | How long a failed send held its slot to count as slow. A receiver that refuses at once is never limited. |
+| `concurrent.slow-receiver.slower-than` | `Duration` | `1s` | How long a failed send held its slot to count as slow. A faster failure never brings a limit about, and never ends one. |
 | `priority.enabled` | `boolean` | `false` | Whether the CONCURRENT lane's claim reads the rows' priority classes (1.13.0; see "Priority classes"). `false` = the claim of 1.12.0, a class stored and ignored. `true` needs the indexes of `db/changelog/opentmf-outbox-priority.sql`: the start is refused without them. The ORDERED lane never reads a class. |
 | `priority.reserved-share.normal` | `int` | `20` | Percent of the claimed rows kept for `NORMAL` while it has rows due, over consecutive claims. 1-99 (validated at boot). |
 | `priority.reserved-share.low` | `int` | `10` | The same for `LOW`. 1-99, and the two together below 100: the rest is `HIGH`'s (validated at boot). |
@@ -1125,15 +1132,20 @@ Since 1.13.0 a pod limits such a receiver:
   `concurrent.slow-receiver.slower-than` (1 s) is a slow failure. After
   `concurrent.slow-receiver.after-failures` (3) slow failures to one receiver in a row, with
   no successful send to it between them, the receiver is limited on that pod. A fast failure
-  counts nothing either way; a receiver that refuses at once is never limited, a receiver
-  that answers is never limited.
+  counts nothing towards the limit: a receiver that refuses at once is never limited by it,
+  and a receiver that answers is never limited. But it does not END a limit either: a receiver
+  that IS limited and then refuses at once stays limited until a send to it succeeds - it was
+  heard of, so the 15 minutes below begin again - and its rows go out one at a time per pod,
+  each failing fast.
 - **What.** A limited receiver's rows hold ONE slot of the pod, queued or sending - that one
   send is also its probe. Its other rows are left by the claim: not leased, not attempted,
   no attempt paid, no backoff; they stay due, each the head of its key, so the rows of their
   keys keep their order. The claim reads past them and takes the other receivers' rows: it
-  reads a skip window of ten times its room of keys and as many rows without a key, a row of
-  each in turn, each on from where the last claim got (since 1.13.0 the claim pause of a
-  transport reads its CONCURRENT rows the same way). A row of a limited receiver rides no
+  reads a skip window of ten times its room of keys and as many rows without a key - 500 of
+  each at most, or its room when that is more - each on from where the last claim got. The
+  two kinds take turns, and a turn ends with a row TAKEN: the rows left on the way do not
+  use it up (since 1.13.0 the claim pause of a transport reads its CONCURRENT rows the same
+  way). A row of a limited receiver rides no
   key's run, and as a head it runs alone.
 - **How it ends.** Every successful send to the receiver doubles the slots it may hold - one,
   two, four - and when that reaches `max-in-flight` the limit is gone: three successes in a
@@ -1188,12 +1200,18 @@ What the limit costs, and where it ends:
   different services names each row's own.
 - **The rows left stay due.** Every claim of that pod reads its skip window while a receiver
   is limited, and another receiver's row behind a large backlog of the limited one is found
-  when the claims have read past that backlog: at most (the limited receiver's due rows) /
-  (10 x the claim's room) claims later, for rows with a key and for rows without one. With the
-  priority classes on, the window is divided among the three classes and, inside a class,
+  when the claims have read past that backlog: one window of it a claim - ten times the
+  claim's room, 500 rows at most - for rows with a key and for rows without one, and also
+  while healthy rows of the other kind fill the room, even a room of one. Healthy rows of its
+  OWN kind ahead of it are sent before it, in their turn, as ever. With the priority classes
+  on, one window (1,000 rows at most) is divided among the three classes and, inside a class,
   between its keys and its rows without a key; a part that is not used goes to the others. A
-  backlog of the same class is then read past in up to six times as many claims - and a backlog
-  of ANOTHER class costs no claim: each class has its own part of every window.
+  backlog of the same class is then read past in about six times as many claims, ten times in
+  a room of one, counted over the claims in which the class has its turn - and a backlog of
+  ANOTHER class costs no claim: each class has its own part of every window. The bound of
+  1,000 rows a claim is for the memory: the rows are loaded with their payloads. Its price: in
+  a room of 100, the default `batch-size`, a backlog of one kind is read past at 500 rows a
+  claim, not at 1,000.
   Measured (F6): with 2,000 rows due for a receiver failing after 11 s,
   the rows of a healthy receiver appended beside them at 20 a second waited 88 ms at the
   median and 9.0 s at most - the first sends, before the limit - none past the bound of 11 s;
@@ -1298,7 +1316,9 @@ builds the indexes itself, while it runs - a supported way:
    ```
 
    One that fails leaves an INVALID index of its name: `drop index concurrently`
-   it and run the statement again.
+   it and run the statement again. The file's four `comment on index` statements
+   only describe the indexes; run them too if your databases are compared with
+   one another - the changeset does not, once it is marked ran.
 3. Set `opentmf.outbox.priority.enabled: true` at a later start. The check at
    the start asks for the four names, valid - not for who built them.
 
@@ -1307,12 +1327,23 @@ valid indexes of these names its changeset is marked ran and touches none.
 Include it once they are there, so that a new database gets them too. While one
 is missing or invalid, it drops and builds all four.
 
-**An index of the right name with another definition is yours to correct.** The
-start goes on, because no order and no row depends on it - but a claim may read
-the whole backlog. One WARN names the index, what was found and what the
-changelog builds. It compares the columns in order, uniqueness and whether the
-index is partial; it does not read inside an expression or a condition, so copy
-the statements as they are.
+**Copy the statements exactly: an index built by hand is yours to correct.** The
+changeset goes by the names and does not heal it. The start goes on, because no
+order and no row depends on it - but a claim may read the whole backlog. The
+likely mistake is the order of the three columns in the `coalesce`: PostgreSQL
+matches the condition by its text, the order differs from the older claim
+indexes' on purpose, and with another one the index is never read. One WARN per
+index says that it differs from the library's, what was found and what the
+changelog builds. It compares the columns in order, uniqueness and the
+condition's parts - the lane, the null tests, the order in the `coalesce` - not
+the class expression; it is proven on PostgreSQL 18.1. To have the library build
+them again, drop the four indexes and, if the changeset was marked ran, its
+record too - then the next start with the changelog included runs it:
+
+```sql
+delete from databasechangelog
+ where author = 'opentmf-outbox' and id = 'priority-001-claim-and-gauge-indexes';
+```
 
 **What the relay does then, on the CONCURRENT lane:**
 
@@ -2079,7 +2110,8 @@ until it regenerates or extends it with these two.
        of rows, either give the start-up probe the time, or build the index
        before the upgrade, while the old version runs: `create index
        concurrently ix_outbox_aggregate on outbox (aggregate_type,
-       aggregate_id, id);`, outside a transaction. **Corrected in 1.13.0:** that
+       aggregate_id, id);`, outside a transaction (the changeset's comment on
+       the index is then not set; it only describes it). **Corrected in 1.13.0:** that
        holds for an upgrade straight to 1.13.0 or later, whose changeset leaves
        a valid index of these columns as it is. The changeset of 1.12.0 itself
        drops it and builds it again at the start, whoever built it.
