@@ -2,6 +2,7 @@ package org.opentmf.outbox.internal;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatExceptionOfType;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
@@ -20,6 +21,7 @@ import org.apache.kafka.common.errors.RecordTooLargeException;
 import org.apache.kafka.common.errors.TimeoutException;
 import org.apache.kafka.common.errors.TopicAuthorizationException;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.mockito.ArgumentCaptor;
 import org.opentmf.outbox.OutboxEvent;
 import org.opentmf.outbox.OutboxHeaders;
@@ -302,6 +304,21 @@ class KafkaOutboxPublisherTests {
             publisher.transportDown(
                 event, new KafkaException("x", new TopicAuthorizationException("topic"))))
         .isFalse();
+  }
+
+  /** Two failures that name each other as their cause: read once round, never for good. */
+  @Test
+  @Timeout(value = 10, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+  @SuppressWarnings("unchecked")
+  void aChainOfCausesThatLeadsBackIntoItself_isReadOnce() {
+    IllegalStateException first = new IllegalStateException("first");
+    KafkaException failure = new KafkaException("Send failed", first);
+    first.initCause(failure);
+    when(template.isTransactional()).thenReturn(false);
+    when(template.send(any(ProducerRecord.class))).thenThrow(failure);
+
+    assertThatThrownBy(() -> publisher.publish(event("topic", null))).isSameAs(failure);
+    assertThat(publisher.transportDown(event("topic", null), failure)).isFalse();
   }
 
   // ------------------------------------------- a record too large for Kafka (1.13.0)

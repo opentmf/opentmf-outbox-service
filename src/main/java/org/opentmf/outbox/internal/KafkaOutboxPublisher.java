@@ -2,7 +2,12 @@ package org.opentmf.outbox.internal;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.IdentityHashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -199,7 +204,7 @@ class KafkaOutboxPublisher implements OutboxPublisher {
    */
   @Override
   public boolean transportDown(OutboxEvent event, RuntimeException failure) {
-    for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+    for (Throwable cause : causes(failure)) {
       if (cause instanceof RetriableException || cause instanceof TimeoutException) {
         return true;
       }
@@ -237,12 +242,22 @@ class KafkaOutboxPublisher implements OutboxPublisher {
 
   /** Kafka's refusal of the record as too large, wherever the failure carries it; else null. */
   private static RecordTooLargeException tooLarge(RuntimeException failure) {
-    for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+    for (Throwable cause : causes(failure)) {
       if (cause instanceof RecordTooLargeException refusal) {
         return refusal;
       }
     }
     return null;
+  }
+
+  /** The failure and its causes, outermost first, each once: a chain can lead back into itself. */
+  private static List<Throwable> causes(Throwable failure) {
+    List<Throwable> causes = new ArrayList<>();
+    Set<Throwable> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+    for (Throwable cause = failure; cause != null && seen.add(cause); cause = cause.getCause()) {
+      causes.add(cause);
+    }
+    return causes;
   }
 
   /**

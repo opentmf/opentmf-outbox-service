@@ -108,6 +108,16 @@ steps.
 - spring-boot-starter-parent 4.2.0 → 4.2.1: the library is compiled and tested against Boot
   4.2.1; a consumer's own parent wins at runtime. The requirement stays Spring Boot 4.1+.
 
+### Fixed
+
+- A send failure whose chain of causes leads back into itself no longer holds the Kafka
+  publisher's thread for good.
+
+### Dependencies
+
+- spring-boot-starter-parent 4.2.0 → 4.2.1: the library is compiled and tested against Boot
+  4.2.1; a consumer's own parent wins at runtime. The requirement stays Spring Boot 4.1+.
+
 ### Build (contributors)
 
 - pitest-maven 1.30.2 → 1.31.1 (the mutation profile only).
