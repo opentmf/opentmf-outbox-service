@@ -3,10 +3,14 @@ package org.opentmf.outbox.internal;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
 
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.time.Duration;
 import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.Test;
+import org.slf4j.LoggerFactory;
 
 /** One pod's slow-receiver limit on a hand-moved clock. */
 class OutboxSlowReceiversTests {
@@ -80,6 +84,44 @@ class OutboxSlowReceiversTests {
 
     assertThat(receivers.allowed("h")).isEqualTo(OutboxSlowReceivers.ALL);
     assertThat(gauge()).isZero();
+  }
+
+  /**
+   * The line that says a receiver is limited names the failure's TYPE: its message may carry the
+   * address with its query, or a piece of the payload.
+   */
+  @Test
+  void theLineOfTheLimit_namesTheFailuresType_neverItsMessage() {
+    Logger logger = (Logger) LoggerFactory.getLogger(OutboxSlowReceivers.class);
+    ListAppender<ILoggingEvent> log = new ListAppender<>();
+    log.start();
+    logger.addAppender(log);
+    try {
+      for (int i = 0; i < 3; i++) {
+        receivers.failed(
+            "https://h", SLOW, new IllegalStateException("POST https://h/x?token=s3cret failed"));
+      }
+    } finally {
+      logger.detachAppender(log);
+    }
+    assertThat(log.list).hasSize(1);
+    assertThat(log.list.get(0).getFormattedMessage())
+        .contains("https://h is LIMITED", "java.lang.IllegalStateException")
+        .doesNotContain("token", "s3cret", "failed)");
+    assertThat(log.list.get(0).getThrowableProxy()).isNull();
+  }
+
+  /** A receiver that now refuses at once was heard of: it is not silent, its limit stands. */
+  @Test
+  void aFastFailureOfALimitedReceiver_isHeardOf() {
+    failSlowly(receivers, "h", 3);
+    nanos.addAndGet(OutboxSlowReceivers.SILENT.toNanos() - 1);
+    receivers.failed("h", FAST, LATE);
+    nanos.addAndGet(Duration.ofMinutes(1).toNanos());
+
+    receivers.endTheSilent(name -> false);
+
+    assertThat(receivers.allowed("h")).isEqualTo(1);
   }
 
   /** A fast failure is neither a slow one nor a success: the run of slow failures stands. */

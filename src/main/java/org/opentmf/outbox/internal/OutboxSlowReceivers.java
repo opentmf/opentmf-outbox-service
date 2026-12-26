@@ -94,6 +94,11 @@ final class OutboxSlowReceivers {
       return slowFailuresInARow;
     }
 
+    /** A failure that was not slow: heard of, and nothing else changes. */
+    synchronized void failedFast(long now) {
+      heardAt = now;
+    }
+
     synchronized boolean heardSince(long instant) {
       return heardAt - instant > 0;
     }
@@ -202,13 +207,21 @@ final class OutboxSlowReceivers {
 
   /**
    * A send to the receiver failed after holding its slot for {@code heldNanos}: a slow one counts
-   * towards the limit, and puts a limited receiver back to one slot.
+   * towards the limit, and puts a limited receiver back to one slot; a faster one says only that
+   * the receiver was heard of.
    */
   void failed(String receiver, long heldNanos, RuntimeException cause) {
-    if (!enabled() || receiver == null || heldNanos <= slowerThanNanos) {
+    if (!enabled() || receiver == null) {
       return;
     }
     long now = nanos.getAsLong();
+    if (heldNanos <= slowerThanNanos) {
+      State known = states.get(receiver);
+      if (known != null) {
+        known.failedFast(now);
+      }
+      return;
+    }
     int failures =
         states.computeIfAbsent(receiver, name -> new State()).failedSlowly(now, afterFailures);
     if (failures > 0) {
@@ -220,7 +233,7 @@ final class OutboxSlowReceivers {
           receiver,
           failures,
           Duration.ofNanos(heldNanos).toMillis(),
-          cause.toString());
+          cause.getClass().getName()); // its type alone: a message may carry an address
     }
     forgetTheSilent(now);
   }
