@@ -135,9 +135,10 @@ class PreviousReleaseStatementsIT {
           .as("every query the previous release ran, unchanged")
           .containsAllEntriesOf(before);
       assertThat(queries(now).keySet())
-          .as("what this release adds reads the classes, and nothing else")
+          .as("what this release adds reads the classes, or runs only while the pod leaves rows")
           .filteredOn(method -> !before.containsKey(method))
-          .allSatisfy(method -> assertThat(method).containsPattern("ByPriority|ByClass"));
+          .allSatisfy(
+              method -> assertThat(method).containsPattern("ByPriority|ByClass|PastSkipped"));
     }
   }
 }

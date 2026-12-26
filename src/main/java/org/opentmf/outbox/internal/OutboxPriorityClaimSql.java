@@ -31,11 +31,13 @@ package org.opentmf.outbox.internal;
  *       class's walk, and a lower class's share is never spent on a key the urgent class serves
  *       anyway. Its head is the key's first due row (one probe, {@code
  *       ix_outbox_concurrent_keyed}). The walk stops at {@code :limit} heads;
- *   <li>{@code unkeyed} - the class's due rows without a key, in {@code id} order;
+ *   <li>{@code unkeyed} - the class's due rows without a key, in {@code id} order: those above
+ *       the class's id cursor, then those up to it;
  *   <li>the two merged, oldest first, each kept in its own order: a head sorts by the highest
  *       {@code id} among the heads walked up to it, so what is picked is always a PREFIX of the
  *       walk and of the rows without a key. {@code pos} is the place in that order, {@code
- *       key_pos} a head's place in the walk;
+ *       key_pos} a head's place in the walk. While the pod leaves rows ({@code :skipping}) the
+ *       two take turns instead, so a backlog that is left of one kind never hides the other;
  *   <li>one more row per class, with no row id: how far a walk got that was stopped by its
  *       step bound before it found {@code :limit} heads - {@code claim_until_N} of the result,
  *       given only when every head the walk found was picked. The caller moves the class's cursor
@@ -98,6 +100,24 @@ final class OutboxPriorityClaimSql {
   /** The same for the LOW walk. */
   static final String UNTIL_LOW = "claim_until_3";
 
+  /** The key of the last HIGH head picked - locked by another transaction or not. */
+  static final String KEY_HIGH = "claim_key_1";
+
+  /** The same for the NORMAL walk. */
+  static final String KEY_NORMAL = "claim_key_2";
+
+  /** The same for the LOW walk. */
+  static final String KEY_LOW = "claim_key_3";
+
+  /** The id of the last HIGH row without a key that was picked - locked elsewhere or not. */
+  static final String ID_HIGH = "claim_id_1";
+
+  /** The same for the NORMAL class. */
+  static final String ID_NORMAL = "claim_id_2";
+
+  /** The same for the LOW class. */
+  static final String ID_LOW = "claim_id_3";
+
   /** A class's walk reads at most this many keys per row asked for, and never fewer than... */
   static final int STEPS_PER_ROW = 4;
 
@@ -105,35 +125,42 @@ final class OutboxPriorityClaimSql {
   static final int STEP_FLOOR = 200;
 
   /**
-   * The claim of the three classes. Parameters: {@code :now}; the classes' cursors {@code
-   * :after1} (HIGH), {@code :after2} (NORMAL), {@code :after3} (LOW), {@code ""} = from the first
-   * key; {@code :limit} - the rows to pick, and the heads each class reads at most; {@code
-   * :reservedNormal} and {@code :reservedLow} - the rows owed to the two lower classes, picked
-   * before any other. The keys each class walks at most - its step bound - are the statement's
-   * own: {@value #STEPS_PER_ROW} for every row asked for, and never fewer than {@value
-   * #STEP_FLOOR}.
+   * The claim of the three classes. Parameters: {@code :now}; {@code :limit} - the rows to pick,
+   * and the heads and the rows without a key each class reads at most; and three arrays, given as
+   * literals, with one element for each class in the order HIGH, NORMAL, LOW: {@code :afterKeys}
+   * the key cursors ({@code ""} = from the first key), {@code :afterIds} the id cursors of the rows
+   * without a key (0 = from the first), {@code :reserved} the places of each class picked before
+   * any other row. {@code :skipping} - this pod leaves rows (a limited receiver, a paused
+   * transport): a class's keyed heads and its rows without a key then take turns, one by one, so a
+   * backlog of one kind never hides the other; otherwise the older goes first. The keys each class
+   * walks at most - its step bound - are the statement's own: {@value #STEPS_PER_ROW} for every row
+   * asked for, and never fewer than {@value #STEP_FLOOR}.
    */
   static final String CLAIM =
       """
       with recursive
-        args (now, lim, steps) as (
+        args (now, lim, steps, skipping) as (
           select cast(:now as timestamptz), cast(:limit as integer),
-            greatest(200, cast(:limit as integer) * 4)),
+            greatest(200, cast(:limit as integer) * 4), cast(:skipping as boolean)),
         in_flight as (
           select coalesce(array_agg(distinct f.ordering_key), '{}') as keys from outbox f
           where f.claimed_until > (select a.now from args a)
             and f.claimed_until > timestamptz '2000-01-01 UTC' and f.relayed_on is null
             and f.lane = 'CONCURRENT' and f.ordering_key is not null),
         cand as (
-          select cls.rank as walk, cls.reserved, c.id, c.key_pos, c.pos, c.walked
+          select cls.rank as walk, cls.reserved, c.id, c.key_pos, c.k, c.pos, c.walked
           from args a
           cross join (values
-              (1, cast(:after1 as varchar) collate "C", cast('{}' as integer[]), 0),
-              (2, cast(:after2 as varchar) collate "C", cast('{1}' as integer[]),
-                cast(:reservedNormal as integer)),
-              (3, cast(:after3 as varchar) collate "C", cast('{1,2}' as integer[]),
-                cast(:reservedLow as integer))
-            ) cls (rank, after, urgent, reserved)
+              (1, (cast(:afterKeys as varchar[]))[1] collate "C",
+                (cast(:afterIds as bigint[]))[1], cast('{}' as integer[]),
+                (cast(:reserved as integer[]))[1]),
+              (2, (cast(:afterKeys as varchar[]))[2] collate "C",
+                (cast(:afterIds as bigint[]))[2], cast('{1}' as integer[]),
+                (cast(:reserved as integer[]))[2]),
+              (3, (cast(:afterKeys as varchar[]))[3] collate "C",
+                (cast(:afterIds as bigint[]))[3], cast('{1,2}' as integer[]),
+                (cast(:reserved as integer[]))[3])
+            ) cls (rank, after, after_id, urgent, reserved)
           cross join lateral (
             with recursive
               walk (k, n) as (
@@ -168,7 +195,7 @@ final class OutboxPriorityClaimSql {
                   w.n + 1
                 from walk w where w.k is not null and w.n < a.steps),
               heads as (
-                select h.id, keys.n as key_pos from walk keys
+                select h.id, keys.n as key_pos, keys.k from walk keys
                 cross join lateral (
                   select h.id from outbox h
                   where h.lane = 'CONCURRENT' and h.ordering_key = keys.k
@@ -199,31 +226,52 @@ final class OutboxPriorityClaimSql {
                        limit 1) is null
                 limit a.lim),
               unkeyed as (
-                select u.id from outbox u
-                where u.lane = 'CONCURRENT' and u.ordering_key is null
-                  and coalesce(u.parked_on, u.cancelled_on, u.relayed_on) is null
-                  and (case u.priority when 'HIGH' then 1 when 'LOW' then 3 else 2 end) = cls.rank
-                  and (u.release_at is null or u.release_at <= a.now)
-                   and u.next_attempt_on <= a.now
-                   and (u.claimed_until is null or u.claimed_until <= a.now)
-                order by u.id limit a.lim)
-            select s.id, s.key_pos, row_number() over (order by s.age, s.key_pos) as pos,
+                select r.id, row_number() over (order by r.part, r.id) as turn
+                from (
+                  (select 1 as part, u.id from outbox u
+                   where u.lane = 'CONCURRENT' and u.ordering_key is null
+                     and coalesce(u.parked_on, u.cancelled_on, u.relayed_on) is null
+                     and (case u.priority when 'HIGH' then 1 when 'LOW' then 3 else 2 end)
+                       = cls.rank
+                     and u.id > cls.after_id
+                     and (u.release_at is null or u.release_at <= a.now)
+                      and u.next_attempt_on <= a.now
+                      and (u.claimed_until is null or u.claimed_until <= a.now)
+                   order by u.id limit a.lim)
+                  union all
+                  (select 2 as part, u.id from outbox u
+                   where u.lane = 'CONCURRENT' and u.ordering_key is null
+                     and coalesce(u.parked_on, u.cancelled_on, u.relayed_on) is null
+                     and (case u.priority when 'HIGH' then 1 when 'LOW' then 3 else 2 end)
+                       = cls.rank
+                     and u.id <= cls.after_id
+                     and (u.release_at is null or u.release_at <= a.now)
+                      and u.next_attempt_on <= a.now
+                      and (u.claimed_until is null or u.claimed_until <= a.now)
+                   order by u.id limit a.lim)) r
+                order by turn limit a.lim)
+            select s.id, s.key_pos, s.k,
+              row_number() over (
+                order by case when a.skipping then s.turn else s.age end, s.key_pos) as pos,
               cast(null as varchar) collate "C" as walked
             from (
-              select w.id, w.key_pos,
+              select w.id, w.key_pos, w.k,
+                row_number() over (order by w.key_pos) as turn,
                 max(w.id) over (order by w.key_pos rows between unbounded preceding and current row)
                   as age
               from heads w
               union all
-              select u.id, cast(null as integer), u.id from unkeyed u) s
+              select u.id, cast(null as integer), cast(null as varchar) collate "C", u.turn, u.id
+              from unkeyed u) s
             union all
-            select cast(null as bigint), cast(null as integer), cast(null as bigint),
+            select cast(null as bigint), cast(null as integer), cast(null as varchar) collate "C",
+              cast(null as bigint),
               case when (select count(*) from heads) < a.lim
                   and not exists (select 1 from walk w where w.k is null)
                 then (select w.k from walk w where w.n > 0 order by w.n desc limit 1) end
           ) c),
         picked as (
-          select c.id, c.walk, c.pos, c.key_pos from cand c
+          select c.id, c.walk, c.pos, c.key_pos, c.k from cand c
           where c.id is not null
           order by case when c.pos <= c.reserved then 0 else 1 end, c.walk, c.pos
           limit (select a.lim from args a)),
@@ -241,13 +289,25 @@ final class OutboxPriorityClaimSql {
           select
             max(case when m.walk = 1 then m.walked end) as claim_until_1,
             max(case when m.walk = 2 then m.walked end) as claim_until_2,
-            max(case when m.walk = 3 then m.walked end) as claim_until_3
+            max(case when m.walk = 3 then m.walked end) as claim_until_3,
+            (select p.k from picked p where p.walk = 1 and p.key_pos is not null
+             order by p.key_pos desc limit 1) as claim_key_1,
+            (select p.id from picked p where p.walk = 1 and p.key_pos is null
+             order by p.pos desc limit 1) as claim_id_1,
+            (select p.k from picked p where p.walk = 2 and p.key_pos is not null
+             order by p.key_pos desc limit 1) as claim_key_2,
+            (select p.id from picked p where p.walk = 2 and p.key_pos is null
+             order by p.pos desc limit 1) as claim_id_2,
+            (select p.k from picked p where p.walk = 3 and p.key_pos is not null
+             order by p.key_pos desc limit 1) as claim_key_3,
+            (select p.id from picked p where p.walk = 3 and p.key_pos is null
+             order by p.pos desc limit 1) as claim_id_3
           from (
             select c.walk, c.walked from cand c
             where c.id is null
               and (select max(x.key_pos) from cand x where x.walk = c.walk)
                 is not distinct from (select max(p.key_pos) from picked p where p.walk = c.walk)) m)
-      select l.*, s.claim_until_1, s.claim_until_2, s.claim_until_3
+      select l.*, s.*
       from swept s
         left join locked l on true""";
 

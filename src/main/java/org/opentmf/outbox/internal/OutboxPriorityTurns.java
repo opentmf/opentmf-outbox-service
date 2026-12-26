@@ -24,12 +24,20 @@ import org.opentmf.outbox.OutboxProperties;
  * average, the remainder carried from claim to claim.
  *
  * <p><strong>A class's cursor</strong> moves to the last key of its walk that the claim went
- * through, so the keys behind it are the next claim's first - round-robin inside the class. When
- * the walk was stopped by its step bound with every head it found picked, the cursor moves to
- * where the walk got instead, past the keys it stepped over, and the claim is repeated at once
- * ({@link #sweeping}) until the walk has been once round all the class's keys - then the relay
- * goes back to its own pace: a class whose keys are all stepped over (held, backing off, a more
- * urgent class's) costs one bounded walk per claim and never a busy loop.
+ * through, so the keys behind it are the next claim's first - round-robin inside the class; past
+ * heads another transaction holds locked too, as the claim without classes does. When the walk was
+ * stopped by its step bound with every head it found picked, the cursor moves to where the walk got
+ * instead, past the keys it stepped over, and the claim is repeated at once ({@link #sweeping})
+ * until the walk has been once round all the class's keys. The classes' rounds run side by side: a
+ * class that has been round starts no new round while another is still on its own, and after {@link
+ * #SWEEPS} repeated claims the relay goes back to its own pace whatever is left - its next pass
+ * goes on from there. So classes whose keys are all stepped over (held, backing off, a more urgent
+ * class's) cost a pass the round of the largest of them at most, and never a busy loop.
+ *
+ * <p><strong>While the pod leaves rows</strong> (a receiver is limited or a transport paused here)
+ * a claim reads a skip window. Its places are then divided among the classes ({@link #reserved}),
+ * so the rows left of one class never fill it, and each class's rows without a key are read on from
+ * a cursor of their own ({@link #idCursor}).
  */
 final class OutboxPriorityTurns {
 
@@ -41,8 +49,26 @@ final class OutboxPriorityTurns {
 
   private static final int WHOLE = 100;
 
+  private static final int CLASSES = 3;
+
+  /** The claims repeated at once for sweeping walks alone, at most, before the pass ends. */
+  static final int SWEEPS = 50;
+
   /** One row the claim returned: the walk that picked it, its place, a keyed head's key place. */
   record Pick(OutboxEvent row, int walk, long pos, Integer keyPos) {}
+
+  /** How far a claim got, by walk - whether or not the rows were locked by someone else. */
+  static final class Reached {
+
+    /** Where a walk stopped by its step bound got, every head of it picked; else null. */
+    final String[] until = new String[LOW + 1];
+
+    /** The key of the last head picked; null = none was. */
+    final String[] key = new String[LOW + 1];
+
+    /** The id of the last row without a key that was picked; null = none was. */
+    final Long[] id = new Long[LOW + 1];
+  }
 
   /** Percent of the claimed rows, by walk: the HIGH class reserves nothing. */
   private final int[] share = new int[LOW + 1];
@@ -51,11 +77,22 @@ final class OutboxPriorityTurns {
   private final int[] owed = new int[LOW + 1];
   private final String[] cursor = {"", "", "", ""};
 
+  /** The rows without a key, while the pod leaves rows: read on above this id; 0 = the first. */
+  private final long[] idCursor = new long[LOW + 1];
+
+  /** Whether the claim under way reads a skip window. */
+  private boolean skipping;
+
   /** Where a class's sweep began, while one runs; whether it has gone round the last key. */
   private final String[] anchor = new String[LOW + 1];
 
   private final boolean[] wrapped = new boolean[LOW + 1];
+
+  /** The class has been round while another is still on its round: it starts no new one. */
+  private final boolean[] beenRound = new boolean[LOW + 1];
+
   private boolean sweeping;
+  private int sweeps;
 
   OutboxPriorityTurns(OutboxProperties.Priority.ReservedShare reserved) {
     share[NORMAL] = reserved.getNormal();
@@ -71,8 +108,30 @@ final class OutboxPriorityTurns {
     return owed[walk];
   }
 
-  /** A new claim of {@code room} rows: each lower class's credit grows, and it is owed its rows. */
-  void owe(int room) {
+  /** The rows of the walk's class without a key are read on above this id. */
+  long idCursor(int walk) {
+    return idCursor[walk];
+  }
+
+  /**
+   * The places of the claim picked for the walk's class before any other row: the rows it is owed -
+   * and in a skip window of {@code limit} rows a third of them, because most of what is picked
+   * there is left; what a class does not fill goes to the others.
+   */
+  int reserved(int walk, int limit) {
+    if (skipping) {
+      return walk == HIGH ? 0 : limit / CLASSES;
+    }
+    return owed[walk];
+  }
+
+  /**
+   * A new claim of {@code room} rows: each lower class's credit grows, and it is owed its rows.
+   *
+   * @param skipping whether the pod leaves rows now, so that the claim reads a skip window
+   */
+  void owe(int room, boolean skipping) {
+    this.skipping = skipping;
     for (int walk = NORMAL; walk <= LOW; walk++) {
       int grown = share[walk] * room;
       // one claim's worth, one row at least - and the part of a row carried from the claim before
@@ -82,46 +141,59 @@ final class OutboxPriorityTurns {
     }
   }
 
-  /** Whether the row was picked as one its class is owed. */
-  boolean isOwed(Pick pick) {
-    return pick.pos() <= owed[pick.walk()];
-  }
-
-  /**
-   * The order the rows were picked in - the rows owed first, then the most urgent class, then the
-   * place in the walk: the order a claim with a paused transport goes through its candidates.
-   */
-  Comparator<Pick> picked() {
-    return Comparator.comparing((Pick pick) -> isOwed(pick) ? 0 : 1)
-        .thenComparing(Pick::walk)
-        .thenComparing(Pick::pos);
-  }
-
   /**
    * The claim is over: the credits pay for the owed rows that were leased, and every class's
-   * cursor moves.
+   * cursors move.
    *
    * @param picks every row the claim returned
    * @param unseen the ids of the rows the claim did not go through: its room filled first
    * @param leased the ids of the rows it leased
-   * @param until per walk, where a walk stopped by its step bound got, every head of it picked
+   * @param reached how far the claim got in each class
    */
-  void settle(List<Pick> picks, Set<Long> unseen, Set<Long> leased, String[] until) {
+  void settle(List<Pick> picks, Set<Long> unseen, Set<Long> leased, Reached reached) {
     sweeping = false;
     for (int walk = HIGH; walk <= LOW; walk++) {
       int rank = walk;
       List<Pick> mine = picks.stream().filter(pick -> pick.walk() == rank).toList();
-      long paid =
-          mine.stream()
-              .filter(pick -> isOwed(pick) && leased.contains(pick.row().getId()))
-              .count();
-      credit[walk] -= (int) paid * WHOLE;
+      long taken = mine.stream().filter(pick -> leased.contains(pick.row().getId())).count();
+      credit[walk] -= (int) Math.min(owed[walk], taken) * WHOLE;
       owed[walk] = 0;
-      move(walk, mine, unseen, until[walk]);
+      move(walk, mine, unseen, reached);
+      moveId(walk, mine, unseen, reached.id[walk]);
+    }
+    if (!sweeping) {
+      sweeps = 0;
+      Arrays.fill(beenRound, false);
+    } else if (++sweeps >= SWEEPS) {
+      sweeps = 0;
+      sweeping = false; // the pass ends here; the rounds go on in the next one
     }
   }
 
-  private void move(int walk, List<Pick> mine, Set<Long> unseen, String until) {
+  /** The rows without a key: on above the last one gone through; from the first when none is. */
+  private void moveId(int walk, List<Pick> mine, Set<Long> unseen, Long reached) {
+    if (!skipping) {
+      idCursor[walk] = 0;
+      return;
+    }
+    List<Long> ids =
+        mine.stream()
+            .filter(pick -> pick.keyPos() == null)
+            .sorted(Comparator.comparing(Pick::pos))
+            .map(pick -> pick.row().getId())
+            .toList();
+    int seen = 0;
+    while (seen < ids.size() && !unseen.contains(ids.get(seen))) {
+      seen++;
+    }
+    if (seen == ids.size()) {
+      idCursor[walk] = reached == null ? 0 : reached;
+    } else if (seen > 0) {
+      idCursor[walk] = ids.get(seen - 1);
+    }
+  }
+
+  private void move(int walk, List<Pick> mine, Set<Long> unseen, Reached reached) {
     List<Pick> heads =
         mine.stream()
             .filter(pick -> pick.keyPos() != null)
@@ -136,12 +208,12 @@ final class OutboxPriorityTurns {
       if (seen > 0) {
         cursor[walk] = heads.get(seen - 1).row().getOrderingKey();
       }
-    } else if (until != null) {
-      sweep(walk, until);
+    } else if (reached.until[walk] != null) {
+      sweep(walk, reached.until[walk]);
     } else {
       anchor[walk] = null;
-      if (seen > 0) {
-        cursor[walk] = heads.get(seen - 1).row().getOrderingKey();
+      if (reached.key[walk] != null) { // past the heads another transaction holds locked too
+        cursor[walk] = reached.key[walk];
       }
     }
   }
@@ -149,6 +221,10 @@ final class OutboxPriorityTurns {
   /** The walk was stopped by its step bound: on from where it got, until it has been round. */
   private void sweep(int walk, String until) {
     String from = cursor[walk];
+    if (beenRound[walk]) { // another class is still on its round: no second one meanwhile
+      cursor[walk] = until;
+      return;
+    }
     if (anchor[walk] == null) {
       anchor[walk] = from;
       wrapped[walk] = false;
@@ -159,6 +235,7 @@ final class OutboxPriorityTurns {
     cursor[walk] = until;
     if (wrapped[walk] && compare(until, anchor[walk]) >= 0) {
       anchor[walk] = null; // once round every key of the class: nothing more to find this pass
+      beenRound[walk] = true;
     } else {
       sweeping = true;
     }
@@ -176,7 +253,7 @@ final class OutboxPriorityTurns {
 
   /**
    * Whether a class's walk stopped at its step bound with keys still ahead that it has not seen
-   * in this round: the claim is worth repeating at once.
+   * in this round: the claim is worth repeating at once - {@link #SWEEPS} times at most.
    */
   boolean sweeping() {
     return sweeping;

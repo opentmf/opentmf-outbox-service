@@ -74,20 +74,38 @@ public interface OutboxEventRepository
    *
    * @return per row: the row, its walk (1 HIGH, 2 NORMAL, 3 LOW), its place in the walk, a keyed
    *     head's place among the walk's keys, then - the same on every row - how far each class's
-   *     walk got when its step bound stopped it; ONE row without an outbox row when none was
-   *     locked
+   *     walk got when its step bound stopped it, the key of the last head picked of each class and
+   *     the id of its last row without a key; ONE row without an outbox row when none was locked
    */
   @NativeQuery(
       value = OutboxPriorityClaimSql.CLAIM,
       sqlResultSetMapping = OutboxPriorityClaimSql.MAPPING)
   List<Object[]> claimByPriority(
       @Param("now") OffsetDateTime now,
-      @Param("after1") String afterHigh,
-      @Param("after2") String afterNormal,
-      @Param("after3") String afterLow,
       @Param("limit") int limit,
-      @Param("reservedNormal") int reservedNormal,
-      @Param("reservedLow") int reservedLow);
+      @Param("afterKeys") String afterKeys,
+      @Param("afterIds") String afterIds,
+      @Param("reserved") String reserved,
+      @Param("skipping") boolean skipping);
+
+  /**
+   * The keyed part of {@link #claimConcurrent} alone, for a pod that leaves rows ({@link
+   * OutboxSkippingClaimSql#KEYED}, 1.13.0); its wrap pass is {@link #claimConcurrentWrap}.
+   */
+  @Query(value = OutboxSkippingClaimSql.KEYED, nativeQuery = true)
+  List<OutboxEvent> claimKeyedPastSkipped(
+      @Param("now") OffsetDateTime now, @Param("after") String after, @Param("limit") int limit);
+
+  /**
+   * The due rows without a key with {@code above < id <= upTo}, for a pod that leaves rows ({@link
+   * OutboxSkippingClaimSql#UNKEYED}, 1.13.0).
+   */
+  @Query(value = OutboxSkippingClaimSql.UNKEYED, nativeQuery = true)
+  List<OutboxEvent> claimUnkeyedPastSkipped(
+      @Param("now") OffsetDateTime now,
+      @Param("above") long above,
+      @Param("upTo") long upTo,
+      @Param("limit") int limit);
 
   /**
    * The keys of the heads the first pass would find above {@code after}, up to {@code limit}, with

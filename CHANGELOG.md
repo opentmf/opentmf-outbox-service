@@ -39,9 +39,9 @@ steps.
   urgency and the shares hold only in the pods that have the switch on.
   **Measured** on 5,000,000 relayed rows with 120,000 open: the four indexes built in 11 s and
   took 9 MB; a row's append, lease and booking wrote 15-30 % more write-ahead log; a claim of 8
-  rows read 418 buffers in under 4 ms (116 without classes). `OutboxPriorityPlanIT` pins the
-  plans, under custom and generic plans and in three states of the statistics, and that no
-  statement of the relay without classes ever reads a class index.
+  rows read 406 buffers in 3-5 ms (111 in about 1 ms without classes). `OutboxPriorityPlanIT`
+  pins the plans, under custom and generic plans and in three states of the statistics, and that
+  no statement of the relay without classes ever reads a class index.
 
 - **A receiver that hangs or fails slowly holds one CONCURRENT slot per pod - on by default.**
   A send holds its slot until it ends, so a backlog for a receiver that never answers, or
@@ -52,7 +52,8 @@ steps.
   row that failed only after holding their slot longer than `slow-receiver.slower-than` (1 s),
   that receiver's rows hold ONE slot of the pod; its other rows are left by the claim - not
   leased, not attempted, no attempt paid, due as before, their keys' order kept - and the other
-  receivers keep the slots. Every successful send doubles the slots it may hold, and with all
+  receivers keep the slots. However large that backlog, with ordering keys or without, the claims
+  read past it, window by window. Every successful send doubles the slots it may hold, and with all
   of them the limit is gone; the rows left are due at once. A receiver is what the publisher
   names by the new default method `OutboxPublisher.receiver` (null = never limited): the
   library's HTTP publisher names the address's origin, its Kafka publisher none; a publisher of
@@ -103,13 +104,14 @@ steps.
   keeps its retry path. A publisher of the service's own is not touched. README "A record too
   large for Kafka".
 
-### Dependencies
-
-- spring-boot-starter-parent 4.2.0 → 4.2.1: the library is compiled and tested against Boot
-  4.2.1; a consumer's own parent wins at runtime. The requirement stays Spring Boot 4.1+.
-
 ### Fixed
 
+- **CONCURRENT rows without an ordering key, over a paused transport, no longer hide the rows
+  behind them.** While a transport was paused (`claim-pause`, 1.11.0) its rows without a key were
+  read from the first one on every claim: a backlog of them larger than the skip window (ten
+  times the claim's room) hid every other CONCURRENT row of the pod until its rows had been due
+  for `claim-pause.max` (1 minute by default). The claims now read on from where the last one
+  got, as they always did for keys. Rows with a key, and the ORDERED lane, are not touched.
 - A send failure whose chain of causes leads back into itself no longer holds the Kafka
   publisher's thread for good.
 
@@ -127,6 +129,9 @@ steps.
   receiver that mostly answers, then fails every request slowly, then answers again; nine
   scenarios (twelve cases) cover the priority classes. `-Dit.slow-receiver.after-failures=0` and
   `-Dit.priority.enabled=false` run them without the limit and without the classes.
+- `OutboxSkippedRowsIT` counts, on PostgreSQL, the claims a row waits behind a backlog that is
+  left - a limited receiver's or a paused transport's, with keys and without, with the classes
+  off and on - and the claims a pass spends on classes with nothing to serve.
 - `OutboxOnboardingIT` has a cell for a database the released 1.12.0 changelog migrated.
 
 ## 1.12.0 - 2026-11-24

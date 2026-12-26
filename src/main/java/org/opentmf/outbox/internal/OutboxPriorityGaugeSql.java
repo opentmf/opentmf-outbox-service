@@ -3,7 +3,7 @@ package org.opentmf.outbox.internal;
 /**
  * The gauge queries BY PRIORITY CLASS (1.13.0), as native SQL constants - run by {@link
  * OutboxEventRepository} only while {@code opentmf.outbox.priority.enabled} is true, and pinned by
- * {@code OutboxClaimPlanIT} with the very same text. Each answers the three classes in one
+ * {@code OutboxPriorityPlanIT} with the very same text. Each answers the three classes in one
  * statement (one snapshot), as the columns {@code high}, {@code normal} and {@code low}, over the
  * CONCURRENT lane's rows only - the lane the classes are read on. A row counts in its OWN class:
  * no class, and any value this version does not know, is NORMAL. None reads the relayed part of

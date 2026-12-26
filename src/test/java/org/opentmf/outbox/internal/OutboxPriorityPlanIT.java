@@ -52,14 +52,15 @@ class OutboxPriorityPlanIT {
   private static final Map<String, String> TYPES =
       Map.ofEntries(
           Map.entry("now", "timestamptz"),
-          Map.entry("after1", "varchar"),
-          Map.entry("after2", "varchar"),
-          Map.entry("after3", "varchar"),
+          Map.entry("afterKeys", "varchar"),
+          Map.entry("afterIds", "varchar"),
+          Map.entry("reserved", "varchar"),
+          Map.entry("skipping", "boolean"),
           Map.entry("after", "varchar"),
           Map.entry("until", "varchar"),
+          Map.entry("above", "bigint"),
+          Map.entry("upTo", "bigint"),
           Map.entry("limit", "int"),
-          Map.entry("reservedNormal", "int"),
-          Map.entry("reservedLow", "int"),
           Map.entry("ids", "varchar"),
           Map.entry("heads", "varchar"));
 
@@ -245,6 +246,18 @@ class OutboxPriorityPlanIT {
     return "'" + text + "'";
   }
 
+  /** The claim's parameters as SQL; the id cursors all alike. */
+  private static Map<String, String> args(
+      List<String> cursors, long afterId, int limit, List<Integer> reserved, boolean skipping) {
+    return Map.of(
+        "now", "now()",
+        "afterKeys", quoted(OutboxRelayWorker.keysLiteral(cursors)),
+        "afterIds", quoted("{%1$d,%1$d,%1$d}".formatted(afterId)),
+        "limit", String.valueOf(limit),
+        "reserved", quoted("{%d,%d,%d}".formatted(reserved.toArray())),
+        "skipping", String.valueOf(skipping));
+  }
+
   /**
    * One class claim under both plan modes: only its own indexes, the table only for the rows it
    * locks, at most {@code bufferBound} buffers. Returns the rows it locked, per mode.
@@ -259,20 +272,23 @@ class OutboxPriorityPlanIT {
       int reservedLow,
       long bufferBound)
       throws Exception {
+    return claim(
+        what,
+        args(
+            List.of(afterHigh, afterNormal, afterLow),
+            0,
+            limit,
+            List.of(0, reservedNormal, reservedLow),
+            false),
+        limit,
+        bufferBound);
+  }
+
+  private static List<Long> claim(
+      String what, Map<String, String> args, int limit, long bufferBound) throws Exception {
     List<Long> locked = new ArrayList<>();
     for (String mode : PLAN_MODES) {
-      JsonNode explained =
-          explain(
-              OutboxPriorityClaimSql.CLAIM,
-              mode,
-              Map.of(
-                  "now", "now()",
-                  "after1", quoted(afterHigh),
-                  "after2", quoted(afterNormal),
-                  "after3", quoted(afterLow),
-                  "limit", String.valueOf(limit),
-                  "reservedNormal", String.valueOf(reservedNormal),
-                  "reservedLow", String.valueOf(reservedLow)));
+      JsonNode explained = explain(OutboxPriorityClaimSql.CLAIM, mode, args);
       JsonNode plan = explained.get("Plan");
       List<JsonNode> all = nodes(plan, new ArrayList<>());
       assertNoTableScan(what + " " + mode, all);
@@ -437,6 +453,39 @@ class OutboxPriorityPlanIT {
     }
   }
 
+  /**
+   * The skip window of a pod that leaves rows, from the middle of 120,000 rows without a key and
+   * of 10,000 keys: a third of it for each class, read on from the cursors.
+   */
+  @Test
+  @Order(8)
+  void aSkipWindow_isReadOnFromItsCursors() throws Exception {
+    execute(
+        """
+        insert into outbox (aggregate_type, aggregate_id, event_type, destination, payload,
+          created_on, attempts, next_attempt_on, lane, ordering_key, priority)
+        select 'case', 'a', 'e', 'hub', '{}', now(), 0, now() - interval '1 second',
+          'CONCURRENT', case when g % 12 = 0 then 'k' || lpad(g::text, 7, '0') end,
+          (array['LOW', null, 'HIGH'])[1 + g % 3]
+        from generate_series(1, 120000) g""");
+    try {
+      long middle;
+      try (Connection c = connect();
+          Statement st = c.createStatement();
+          ResultSet rs =
+              st.executeQuery("select max(id) - 60000 from outbox where relayed_on is null")) {
+        rs.next();
+        middle = rs.getLong(1);
+      }
+      Map<String, String> args =
+          args(
+              List.of("k0060000", "k0060000", "k0060000"), middle, 80, List.of(0, 26, 26), true);
+      assertThat(claim("skip window", args, 80, 4_500)).containsOnly(80L);
+    } finally {
+      execute(CLEAN);
+    }
+  }
+
   // ------------------------------------------------------------------- gauges
 
   private static final Map<String, String> GAUGES =
@@ -534,6 +583,8 @@ class OutboxPriorityPlanIT {
     Map<String, String> statements =
         Map.ofEntries(
             Map.entry("first pass", OutboxClaimSql.CONCURRENT),
+            Map.entry("skipping, keyed", OutboxSkippingClaimSql.KEYED),
+            Map.entry("skipping, no key", OutboxSkippingClaimSql.UNKEYED),
             Map.entry("head keys", OutboxClaimSql.CONCURRENT_HEADS),
             Map.entry("wrap pass", OutboxClaimSql.CONCURRENT_WRAP),
             Map.entry("ordered claim", OutboxClaimSql.ORDERED),
@@ -549,6 +600,8 @@ class OutboxPriorityPlanIT {
             "now", "now()",
             "after", "'hub:k5000'",
             "until", "'hub:k5'",
+            "above", "0",
+            "upTo", "9223372036854775807",
             "limit", "100",
             "ids", ids,
             "heads", ids);
@@ -654,14 +707,12 @@ class OutboxPriorityPlanIT {
               + sql);
       for (int run = 1; run <= 8; run++) {
         Map<String, String> args =
-            Map.of(
-                "now", "now()",
-                "after1", quoted("hub:k" + run * 1000),
-                "after2", quoted("hub:k" + run * 7),
-                "after3", quoted(""),
-                "limit", String.valueOf(run * 12),
-                "reservedNormal", String.valueOf(run * 2),
-                "reservedLow", String.valueOf(run));
+            args(
+                List.of("hub:k" + run * 1000, "hub:k" + run * 7, ""),
+                run,
+                run * 12,
+                List.of(0, run * 2, run),
+                run % 2 == 0);
         st.execute(
             "execute stmt (" + String.join(", ", names.stream().map(args::get).toList()) + ")");
       }

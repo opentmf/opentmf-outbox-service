@@ -53,7 +53,7 @@ package org.opentmf.outbox.internal;
  */
 final class OutboxClaimSql {
 
-  private static final String IN_FLIGHT =
+  static final String IN_FLIGHT =
       """
       with recursive
         in_flight as (
@@ -62,7 +62,7 @@ final class OutboxClaimSql {
             and f.lane = 'CONCURRENT' and f.ordering_key is not null),
       """;
 
-  private static final String HEADS =
+  static final String HEADS =
       """
         heads as (
           select h.id from keys
@@ -79,7 +79,7 @@ final class OutboxClaimSql {
           limit :limit)
       """;
 
-  private static final String LOCK =
+  static final String LOCK =
       """
         join outbox e on e.id = c.id
       where coalesce(e.relayed_on, e.cancelled_on, e.parked_on) is null
@@ -112,7 +112,7 @@ final class OutboxClaimSql {
       for update of e skip locked""";
 
   /** The first pass's key walk: keys ABOVE {@code :after}, in key order. */
-  private static final String KEYS_ABOVE =
+  static final String KEYS_ABOVE =
       """
             keys (k) as (
               (select o.ordering_key from outbox o

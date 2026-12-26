@@ -3,6 +3,7 @@ package org.opentmf.outbox.internal;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -10,11 +11,12 @@ import org.junit.jupiter.api.Test;
 import org.opentmf.outbox.OutboxEvent;
 import org.opentmf.outbox.OutboxProperties;
 import org.opentmf.outbox.internal.OutboxPriorityTurns.Pick;
+import org.opentmf.outbox.internal.OutboxPriorityTurns.Reached;
 
 /** The claim by priority class's per-pod state: the owed rows, the cursors, the sweep. */
 class OutboxPriorityTurnsTests {
 
-  private static final String[] NO_SWEEP = new String[4];
+  private static final Reached NO_SWEEP = new Reached();
 
   private static OutboxPriorityTurns turns() {
     return new OutboxPriorityTurns(new OutboxProperties().getPriority().getReservedShare());
@@ -27,13 +29,50 @@ class OutboxPriorityTurnsTests {
     return new Pick(row, walk, pos, keyPos);
   }
 
-  private static String[] until(String high, String normal, String low) {
-    return new String[] {null, high, normal, low};
+  private static Reached until(String high, String normal, String low) {
+    Reached reached = new Reached();
+    reached.until[OutboxPriorityTurns.HIGH] = high;
+    reached.until[OutboxPriorityTurns.NORMAL] = normal;
+    reached.until[OutboxPriorityTurns.LOW] = low;
+    return reached;
+  }
+
+  private static Reached reachedLow(String key, Long id) {
+    Reached reached = new Reached();
+    reached.key[OutboxPriorityTurns.LOW] = key;
+    reached.id[OutboxPriorityTurns.LOW] = id;
+    return reached;
+  }
+
+  /** Settles a claim that reached, in every class not said otherwise, the last row it returned. */
+  private static void settle(
+      OutboxPriorityTurns turns,
+      List<Pick> picks,
+      Set<Long> unseen,
+      Set<Long> leased,
+      Reached said) {
+    Reached reached = new Reached();
+    for (int walk = OutboxPriorityTurns.HIGH; walk <= OutboxPriorityTurns.LOW; walk++) {
+      reached.until[walk] = said.until[walk];
+      reached.key[walk] = said.key[walk];
+      reached.id[walk] = said.id[walk];
+    }
+    picks.stream()
+        .sorted(Comparator.comparing(Pick::pos))
+        .forEach(
+            pick -> {
+              if (pick.keyPos() == null && said.id[pick.walk()] == null) {
+                reached.id[pick.walk()] = pick.row().getId();
+              } else if (pick.keyPos() != null && said.key[pick.walk()] == null) {
+                reached.key[pick.walk()] = pick.row().getOrderingKey();
+              }
+            });
+    turns.settle(picks, unseen, leased, reached);
   }
 
   /** The owed rows of one claim, leased: what a standing flood of every class does. */
   private static int[] claimTakingWhatIsOwed(OutboxPriorityTurns turns, int room) {
-    turns.owe(room);
+    turns.owe(room, false);
     int normal = turns.owed(OutboxPriorityTurns.NORMAL);
     int low = turns.owed(OutboxPriorityTurns.LOW);
     List<Pick> picks = new ArrayList<>();
@@ -47,7 +86,7 @@ class OutboxPriorityTurnsTests {
       picks.add(pick(id, null, OutboxPriorityTurns.LOW, i, null));
       leased.add(id++);
     }
-    turns.settle(picks, Set.of(), leased, NO_SWEEP);
+    settle(turns, picks, Set.of(), leased, NO_SWEEP);
     return new int[] {normal, low};
   }
 
@@ -90,10 +129,10 @@ class OutboxPriorityTurnsTests {
   void aClassWithNothingDue_isOwedOneClaimsShareWhenItsRowsCome_notItsWholeAbsence() {
     OutboxPriorityTurns turns = turns();
     for (int claim = 1; claim <= 1_000; claim++) {
-      turns.owe(8);
-      turns.settle(List.of(), Set.of(), Set.of(), NO_SWEEP); // nothing of the class was due
+      turns.owe(8, false);
+      settle(turns, List.of(), Set.of(), Set.of(), NO_SWEEP); // nothing of the class was due
     }
-    turns.owe(8);
+    turns.owe(8, false);
     // one claim's share and the part of a row carried, whatever the absence: 1.6 rows + 0.99
     assertThat(turns.owed(OutboxPriorityTurns.NORMAL)).isEqualTo(2);
     assertThat(turns.owed(OutboxPriorityTurns.LOW)).isEqualTo(1); // 0.8 rows: one row at least
@@ -103,47 +142,27 @@ class OutboxPriorityTurnsTests {
   void anOwedRowNotLeased_isStillOwed() {
     OutboxPriorityTurns turns = turns();
     for (int claim = 1; claim <= 10; claim++) {
-      turns.owe(1);
+      turns.owe(1, false);
       if (claim < 10) {
-        turns.settle(List.of(), Set.of(), Set.of(), NO_SWEEP);
+        settle(turns, List.of(), Set.of(), Set.of(), NO_SWEEP);
       }
     }
     assertThat(turns.owed(OutboxPriorityTurns.LOW)).isEqualTo(1);
     Pick owed = pick(7, null, OutboxPriorityTurns.LOW, 1, null);
-    assertThat(turns.isOwed(owed)).isTrue();
-    turns.settle(List.of(owed), Set.of(), Set.of(), NO_SWEEP); // another pod took it: not leased
-    turns.owe(1);
+    settle(turns, List.of(owed), Set.of(), Set.of(), NO_SWEEP); // another pod took it: not leased
+    turns.owe(1, false);
     assertThat(turns.owed(OutboxPriorityTurns.LOW)).isEqualTo(1);
-    turns.settle(List.of(owed), Set.of(), Set.of(7L), NO_SWEEP);
-    turns.owe(1);
+    settle(turns, List.of(owed), Set.of(), Set.of(7L), NO_SWEEP);
+    turns.owe(1, false);
     assertThat(turns.owed(OutboxPriorityTurns.LOW)).isZero();
-  }
-
-  @Test
-  void theRowsOwedComeFirst_thenTheMostUrgentClass_thenThePlace() {
-    OutboxPriorityTurns turns = turns();
-    for (int claim = 1; claim <= 10; claim++) {
-      turns.owe(1); // by now one NORMAL and one LOW row are owed
-    }
-    List<Pick> picks =
-        new ArrayList<>(
-            List.of(
-                pick(1, null, OutboxPriorityTurns.LOW, 2, null),
-                pick(2, null, OutboxPriorityTurns.HIGH, 2, null),
-                pick(3, null, OutboxPriorityTurns.LOW, 1, null),
-                pick(4, null, OutboxPriorityTurns.NORMAL, 1, null),
-                pick(5, null, OutboxPriorityTurns.HIGH, 1, null),
-                pick(6, null, OutboxPriorityTurns.NORMAL, 2, null)));
-    picks.sort(turns.picked());
-    assertThat(picks.stream().map(pick -> pick.row().getId()))
-        .containsExactly(4L, 3L, 5L, 2L, 6L, 1L);
   }
 
   @Test
   void aClassesCursor_movesToTheLastKeyOfItsOwnWalk_andOnlyItsOwn() {
     OutboxPriorityTurns turns = turns();
-    turns.owe(8);
-    turns.settle(
+    turns.owe(8, false);
+    settle(
+        turns,
         List.of(
             pick(1, "h-b", OutboxPriorityTurns.HIGH, 2, 2),
             pick(2, "h-a", OutboxPriorityTurns.HIGH, 1, 1),
@@ -161,8 +180,9 @@ class OutboxPriorityTurnsTests {
   @Test
   void theKeysTheClaimDidNotGoThrough_keepTheirTurn() {
     OutboxPriorityTurns turns = turns();
-    turns.owe(2);
-    turns.settle(
+    turns.owe(2, false);
+    settle(
+        turns,
         List.of(
             pick(1, "a", OutboxPriorityTurns.HIGH, 1, 1),
             pick(2, "b", OutboxPriorityTurns.HIGH, 2, 2),
@@ -179,11 +199,13 @@ class OutboxPriorityTurnsTests {
   @Test
   void aWalkWhoseFirstKeyWasNotGoneThrough_keepsItsCursor() {
     OutboxPriorityTurns turns = turns();
-    turns.owe(2);
-    turns.settle(
+    turns.owe(2, false);
+    settle(
+        turns,
         List.of(pick(1, "k", OutboxPriorityTurns.HIGH, 1, 1)), Set.of(), Set.of(1L), NO_SWEEP);
-    turns.owe(2);
-    turns.settle(
+    turns.owe(2, false);
+    settle(
+        turns,
         List.of(
             pick(2, "m", OutboxPriorityTurns.HIGH, 1, 1),
             pick(3, "n", OutboxPriorityTurns.HIGH, 2, 2)),
@@ -198,16 +220,17 @@ class OutboxPriorityTurnsTests {
   @Test
   void aSweepThatComesBackExactlyToItsStart_isOver() {
     OutboxPriorityTurns turns = turns();
-    turns.owe(8);
-    turns.settle(
+    turns.owe(8, false);
+    settle(
+        turns,
         List.of(pick(1, "k-250", OutboxPriorityTurns.LOW, 1, 1)), Set.of(), Set.of(1L), NO_SWEEP);
-    turns.owe(8);
-    turns.settle(List.of(), Set.of(), Set.of(), until(null, null, "k-400"));
-    turns.owe(8);
-    turns.settle(List.of(), Set.of(), Set.of(), until(null, null, "k-100"));
+    turns.owe(8, false);
+    settle(turns, List.of(), Set.of(), Set.of(), until(null, null, "k-400"));
+    turns.owe(8, false);
+    settle(turns, List.of(), Set.of(), Set.of(), until(null, null, "k-100"));
     assertThat(turns.sweeping()).isTrue();
-    turns.owe(8);
-    turns.settle(List.of(), Set.of(), Set.of(), until(null, null, "k-250"));
+    turns.owe(8, false);
+    settle(turns, List.of(), Set.of(), Set.of(), until(null, null, "k-250"));
     assertThat(turns.sweeping()).isFalse();
   }
 
@@ -215,11 +238,12 @@ class OutboxPriorityTurnsTests {
   @Test
   void aWalkStoppedAtItsOwnCursor_hasBeenRound() {
     OutboxPriorityTurns turns = turns();
-    turns.owe(8);
-    turns.settle(
+    turns.owe(8, false);
+    settle(
+        turns,
         List.of(pick(1, "k-250", OutboxPriorityTurns.LOW, 1, 1)), Set.of(), Set.of(1L), NO_SWEEP);
-    turns.owe(8);
-    turns.settle(List.of(), Set.of(), Set.of(), until(null, null, "k-250"));
+    turns.owe(8, false);
+    settle(turns, List.of(), Set.of(), Set.of(), until(null, null, "k-250"));
     assertThat(turns.cursor(OutboxPriorityTurns.LOW)).isEqualTo("k-250");
     assertThat(turns.sweeping()).isFalse();
   }
@@ -228,15 +252,15 @@ class OutboxPriorityTurnsTests {
   @Test
   void aRoundBegunAtTheFirstKey_isOverWhenTheWalkWraps() {
     OutboxPriorityTurns turns = turns();
-    turns.owe(8);
-    turns.settle(List.of(), Set.of(), Set.of(), until(null, null, "k-200"));
+    turns.owe(8, false);
+    settle(turns, List.of(), Set.of(), Set.of(), until(null, null, "k-200"));
     assertThat(turns.cursor(OutboxPriorityTurns.LOW)).isEqualTo("k-200");
     assertThat(turns.sweeping()).isTrue();
-    turns.owe(8);
-    turns.settle(List.of(), Set.of(), Set.of(), until(null, null, "k-400"));
+    turns.owe(8, false);
+    settle(turns, List.of(), Set.of(), Set.of(), until(null, null, "k-400"));
     assertThat(turns.sweeping()).isTrue();
-    turns.owe(8);
-    turns.settle(List.of(), Set.of(), Set.of(), until(null, null, "k-100")); // round the last key
+    turns.owe(8, false);
+    settle(turns, List.of(), Set.of(), Set.of(), until(null, null, "k-100")); // round the last key
     assertThat(turns.cursor(OutboxPriorityTurns.LOW)).isEqualTo("k-100");
     assertThat(turns.sweeping()).isFalse();
   }
@@ -244,50 +268,153 @@ class OutboxPriorityTurnsTests {
   @Test
   void aWalkStoppedByItsStepBound_movesOn_untilItHasBeenRoundEveryKeyOnce() {
     OutboxPriorityTurns turns = turns();
-    turns.owe(8);
-    turns.settle(
+    turns.owe(8, false);
+    settle(
+        turns,
         List.of(pick(1, "k-250", OutboxPriorityTurns.LOW, 1, 1)), Set.of(), Set.of(1L), NO_SWEEP);
     assertThat(turns.cursor(OutboxPriorityTurns.LOW)).isEqualTo("k-250");
     assertThat(turns.sweeping()).isFalse();
-    turns.owe(8);
-    turns.settle(List.of(), Set.of(), Set.of(), until(null, null, "k-400")); // the round begins
+    turns.owe(8, false);
+    settle(turns, List.of(), Set.of(), Set.of(), until(null, null, "k-400")); // the round begins
     assertThat(turns.cursor(OutboxPriorityTurns.LOW)).isEqualTo("k-400");
     assertThat(turns.sweeping()).isTrue();
-    turns.owe(8);
-    turns.settle(List.of(), Set.of(), Set.of(), until(null, null, "k-100")); // round the last key
+    turns.owe(8, false);
+    settle(turns, List.of(), Set.of(), Set.of(), until(null, null, "k-100")); // round the last key
     assertThat(turns.sweeping()).isTrue();
-    turns.owe(8);
-    turns.settle(List.of(), Set.of(), Set.of(), until(null, null, "k-300")); // past its start
+    turns.owe(8, false);
+    settle(turns, List.of(), Set.of(), Set.of(), until(null, null, "k-300")); // past its start
     assertThat(turns.cursor(OutboxPriorityTurns.LOW)).isEqualTo("k-300");
     assertThat(turns.sweeping()).isFalse();
     // the next pass begins a new round
-    turns.owe(8);
-    turns.settle(List.of(), Set.of(), Set.of(), until(null, null, "k-500"));
+    turns.owe(8, false);
+    settle(turns, List.of(), Set.of(), Set.of(), until(null, null, "k-500"));
     assertThat(turns.sweeping()).isTrue();
   }
 
   @Test
   void aSweepFromTheFirstKey_isRoundOnceItHasPassedTheLastKey() {
     OutboxPriorityTurns turns = turns();
-    turns.owe(8);
-    turns.settle(List.of(), Set.of(), Set.of(), until("k-200", null, null));
+    turns.owe(8, false);
+    settle(turns, List.of(), Set.of(), Set.of(), until("k-200", null, null));
     assertThat(turns.sweeping()).isTrue();
-    turns.owe(8);
-    turns.settle(List.of(), Set.of(), Set.of(), until("k-050", null, null));
+    turns.owe(8, false);
+    settle(turns, List.of(), Set.of(), Set.of(), until("k-050", null, null));
     assertThat(turns.sweeping()).isFalse();
   }
 
   @Test
   void aWalkThatFoundItsRows_endsTheSweep() {
     OutboxPriorityTurns turns = turns();
-    turns.owe(8);
-    turns.settle(List.of(), Set.of(), Set.of(), until(null, "k-200", null));
+    turns.owe(8, false);
+    settle(turns, List.of(), Set.of(), Set.of(), until(null, "k-200", null));
     assertThat(turns.sweeping()).isTrue();
-    turns.owe(8);
+    turns.owe(8, false);
     Pick found = pick(1, "k-250", OutboxPriorityTurns.NORMAL, 1, 1);
-    turns.settle(List.of(found), Set.of(), Set.of(1L), NO_SWEEP);
+    settle(turns, List.of(found), Set.of(), Set.of(1L), NO_SWEEP);
     assertThat(turns.cursor(OutboxPriorityTurns.NORMAL)).isEqualTo("k-250");
     assertThat(turns.sweeping()).isFalse();
+  }
+
+  /** One class of {@code keys} keys, none of them servable: where a step of 200 keys ends. */
+  private static String stepOn(String from, int keys) {
+    int at = from.isEmpty() ? 0 : Integer.parseInt(from.substring(2));
+    return "k-%05d".formatted((at + 200 - 1) % keys + 1);
+  }
+
+  /** The claims of one pass over three classes with nothing to serve. */
+  private static int claimsOfAPass(OutboxPriorityTurns turns, int high, int normal, int low) {
+    int claims = 0;
+    do {
+      turns.owe(8, false);
+      settle(
+          turns,
+          List.of(),
+          Set.of(),
+          Set.of(),
+          until(
+              stepOn(turns.cursor(OutboxPriorityTurns.HIGH), high),
+              stepOn(turns.cursor(OutboxPriorityTurns.NORMAL), normal),
+              stepOn(turns.cursor(OutboxPriorityTurns.LOW), low)));
+      claims++;
+    } while (turns.sweeping() && claims < 100_000);
+    return claims;
+  }
+
+  /**
+   * Classes of different sizes, nothing to serve in any: their rounds run side by side, so the pass
+   * takes the largest class's round - not a new round of the small ones for as long as another is
+   * still under way, which ends only when all of them happen to end in the same claim.
+   */
+  @Test
+  void threeClassesSweeping_takeTheLargestOnesRound_andTheNextPassBeginsNewOnes() {
+    OutboxPriorityTurns turns = turns();
+
+    assertThat(claimsOfAPass(turns, 5_100, 3_100, 2_300)).isEqualTo(26);
+    assertThat(claimsOfAPass(turns, 5_100, 3_100, 2_300)).isBetween(26, 27);
+  }
+
+  /** A class too large for one pass: the pass ends after 50 claims, the next goes on from there. */
+  @Test
+  void aRoundLongerThanAPass_goesOnInTheNextOne() {
+    OutboxPriorityTurns turns = turns();
+
+    assertThat(claimsOfAPass(turns, 24_000, 3_100, 2_300)).isEqualTo(OutboxPriorityTurns.SWEEPS);
+    assertThat(turns.cursor(OutboxPriorityTurns.HIGH)).isEqualTo("k-10000");
+    assertThat(claimsOfAPass(turns, 24_000, 3_100, 2_300)).isEqualTo(OutboxPriorityTurns.SWEEPS);
+    // 120 steps in all, and the one that comes round
+    assertThat(claimsOfAPass(turns, 24_000, 3_100, 2_300)).isEqualTo(21);
+  }
+
+  /** Heads another transaction holds locked are not in the answer: the cursor goes past them. */
+  @Test
+  void aCursor_goesPastTheHeadsHeldLocked() {
+    OutboxPriorityTurns turns = turns();
+    turns.owe(8, false);
+    settle(turns, List.of(), Set.of(), Set.of(), reachedLow("k-8", null));
+    assertThat(turns.cursor(OutboxPriorityTurns.LOW)).isEqualTo("k-8");
+  }
+
+  /** A skip window is divided among the classes; without one a class reserves what it is owed. */
+  @Test
+  void aSkipWindow_isDividedAmongTheClasses() {
+    OutboxPriorityTurns turns = turns();
+    turns.owe(10, true);
+    assertThat(turns.reserved(OutboxPriorityTurns.HIGH, 100)).isZero(); // it gets all the rest
+    assertThat(turns.reserved(OutboxPriorityTurns.NORMAL, 100)).isEqualTo(33);
+    assertThat(turns.reserved(OutboxPriorityTurns.LOW, 100)).isEqualTo(33);
+    assertThat(turns.owed(OutboxPriorityTurns.NORMAL)).isEqualTo(2); // the share: the room's
+    settle(turns, List.of(), Set.of(), Set.of(), NO_SWEEP);
+    turns.owe(10, false);
+    assertThat(turns.reserved(OutboxPriorityTurns.NORMAL, 10)).isEqualTo(2);
+    assertThat(turns.reserved(OutboxPriorityTurns.LOW, 10)).isEqualTo(1);
+  }
+
+  /** The id cursor: past what was gone through, back to the first when nothing is left. */
+  @Test
+  void theRowsWithoutAKey_areReadOnFromTheirOwnCursor_whileThePodLeavesRows() {
+    OutboxPriorityTurns turns = turns();
+    List<Pick> picks =
+        List.of(
+            pick(11, null, OutboxPriorityTurns.LOW, 1, null),
+            pick(12, null, OutboxPriorityTurns.LOW, 2, null),
+            pick(13, null, OutboxPriorityTurns.LOW, 3, null));
+    turns.owe(1, true);
+    settle(turns, picks, Set.of(13L), Set.of(12L), reachedLow(null, 15L));
+    assertThat(turns.idCursor(OutboxPriorityTurns.LOW)).isEqualTo(12); // 13 keeps its turn
+    turns.owe(1, true);
+    settle(turns, picks, Set.of(11L, 12L, 13L), Set.of(), reachedLow(null, 15L));
+    assertThat(turns.idCursor(OutboxPriorityTurns.LOW)).isEqualTo(12); // none gone through
+    turns.owe(1, true);
+    settle(turns, picks, Set.of(), Set.of(), reachedLow(null, 15L));
+    assertThat(turns.idCursor(OutboxPriorityTurns.LOW)).isEqualTo(15); // the locked ones too
+    turns.owe(1, true);
+    settle(turns, List.of(), Set.of(), Set.of(), NO_SWEEP);
+    assertThat(turns.idCursor(OutboxPriorityTurns.LOW)).isZero();
+    turns.owe(1, true);
+    settle(turns, picks, Set.of(), Set.of(), reachedLow(null, 15L));
+    turns.owe(1, false); // nothing is left any more: from the first again
+    settle(turns, picks, Set.of(), Set.of(), reachedLow(null, 15L));
+    assertThat(turns.idCursor(OutboxPriorityTurns.LOW)).isZero();
   }
 
   @Test

@@ -1130,8 +1130,10 @@ Since 1.13.0 a pod limits such a receiver:
 - **What.** A limited receiver's rows hold ONE slot of the pod, queued or sending - that one
   send is also its probe. Its other rows are left by the claim: not leased, not attempted,
   no attempt paid, no backoff; they stay due, each the head of its key, so the rows of their
-  keys keep their order. The claim reads past them (the skip window of the claim pause, ten
-  times its room) and takes the other receivers' rows. A row of a limited receiver rides no
+  keys keep their order. The claim reads past them and takes the other receivers' rows: it
+  reads a skip window of ten times its room of keys and as many rows without a key, a row of
+  each in turn, each on from where the last claim got (since 1.13.0 the claim pause of a
+  transport reads its CONCURRENT rows the same way). A row of a limited receiver rides no
   key's run, and as a head it runs alone.
 - **How it ends.** Every successful send to the receiver doubles the slots it may hold - one,
   two, four - and when that reaches `max-in-flight` the limit is gone: three successes in a
@@ -1186,8 +1188,13 @@ What the limit costs, and where it ends:
   different services names each row's own.
 - **The rows left stay due.** Every claim of that pod reads its skip window while a receiver
   is limited, and another receiver's row behind a large backlog of the limited one is found
-  when the key walk reaches it: at most (the limited receiver's due rows) / (10 x the claim's
-  room) claims later. Measured (F6): with 2,000 rows due for a receiver failing after 11 s,
+  when the claims have read past that backlog: at most (the limited receiver's due rows) /
+  (10 x the claim's room) claims later, for rows with a key and for rows without one. With the
+  priority classes on, the window is divided among the three classes and, inside a class,
+  between its keys and its rows without a key; a part that is not used goes to the others. A
+  backlog of the same class is then read past in up to six times as many claims - and a backlog
+  of ANOTHER class costs no claim: each class has its own part of every window.
+  Measured (F6): with 2,000 rows due for a receiver failing after 11 s,
   the rows of a healthy receiver appended beside them at 20 a second waited 88 ms at the
   median and 9.0 s at most - the first sends, before the limit - none past the bound of 11 s;
   after the first 20 s the slow receiver held two of the sixteen slots. With a receiver that
@@ -1282,7 +1289,8 @@ every claim would read the whole backlog.
   for one row gives `LOW` every tenth row. A share a class does not use goes to
   the others. Under a standing flood of `HIGH` rows, `NORMAL` and `LOW` rows
   still leave at their shares; without `HIGH` rows, `NORMAL` takes what `LOW`
-  is not owed.
+  is not owed. While the pod leaves rows (a limited receiver, a paused
+  transport), the share counts the rows taken, never the rows left.
 - Inside a class nothing changes: its keys take turns round-robin (each class
   keeps its own cursor), its rows without a key go in `id` order.
 
@@ -1320,7 +1328,8 @@ turn and do not count against their own class's share.
 - **Many keys with rows of two classes cost the lower class a walk.** Such a
   key belongs to its more urgent class, so the lower class steps over it. One
   claim steps over at most `max(200, 4 x room)` keys per class and goes on from
-  there at once in the next claim, so a lower class's key behind tens of
+  there at once in the next claim - for at most 50 such claims in one pass of
+  the relay, then in its next pass - so a lower class's key behind tens of
   thousands of such keys is reached after some claims, not in the first.
 - A row that backs off, is held (`releaseAt`) or parked is not due, exactly as
   before; the claim pause of a transport that is down works as before and
@@ -1334,8 +1343,12 @@ turn and do not count against their own class's share.
   table measured below, against 7 ms for the claim without classes.
 - **A class none of whose keys can be served** - tens of thousands of keys all
   backing off against a receiver that is down, say - is walked once round per
-  claim cycle, in steps of `max(200, 4 x room)` keys, one statement a step. The
-  claim without classes does the same order of work there in one statement.
+  pass of the relay, in steps of `max(200, 4 x room)` keys, one statement a
+  step for all three classes together: a pass takes as many claims as the
+  LARGEST such class has steps (26 for 5,100 keys at a small room), and never
+  more than 50 in a row - a longer round goes on in the next pass, so the
+  relay's other work, the ORDERED lane's claim included, waits for 50 claims at
+  most. The claim without classes does the same order of work in one statement.
 - **Both claims first read the keys in flight** - the rows under a lease: as
   many as the pods' slots and hand-off queues hold, some hundreds. With 50,000
   rows under a lease, forced for the measurement, the class claim read 20,000
@@ -1354,9 +1367,9 @@ machine - compare each pair, not the absolute values:
   and 2.3-2.6 kB with them (15-30 % more): the row enters two of them at its
   append and again at its lease. Its time, 1.1-1.6 ms a transaction without
   and 1.3-1.6 ms with, stayed inside that machine's run-to-run spread.
-- **A claim of 8 rows** read 418 buffers in 3.4-3.8 ms, a claim of 100 rows
-  5,227 buffers in 13-15 ms. The claim without classes read 116 and 1,361
-  buffers in 1.1-1.4 and 2.9-3.1 ms - and was planned for every claim (7 ms
+- **A claim of 8 rows** read 406 buffers in 3.1-4.4 ms, a claim of 100 rows
+  5,101 buffers in 14-20 ms. The claim without classes read 111 and 1,317
+  buffers in 0.7-1.1 and 2.1-3.6 ms - and was planned for every claim (7 ms
   there), which the class claim is not once its plan is cached. The class
   claim reads more because each of the three classes looks for a full claim
   of its own before the rows are picked.

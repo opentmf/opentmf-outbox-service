@@ -56,7 +56,13 @@ import org.opentmf.outbox.internal.OutboxPriorityConverter;
       @ColumnResult(name = "claim_key_pos", type = Integer.class),
       @ColumnResult(name = "claim_until_1", type = String.class),
       @ColumnResult(name = "claim_until_2", type = String.class),
-      @ColumnResult(name = "claim_until_3", type = String.class)
+      @ColumnResult(name = "claim_until_3", type = String.class),
+      @ColumnResult(name = "claim_key_1", type = String.class),
+      @ColumnResult(name = "claim_key_2", type = String.class),
+      @ColumnResult(name = "claim_key_3", type = String.class),
+      @ColumnResult(name = "claim_id_1", type = Long.class),
+      @ColumnResult(name = "claim_id_2", type = Long.class),
+      @ColumnResult(name = "claim_id_3", type = Long.class)
     })
 public class OutboxEvent {
 
