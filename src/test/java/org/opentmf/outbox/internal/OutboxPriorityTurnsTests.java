@@ -157,6 +157,43 @@ class OutboxPriorityTurnsTests {
     assertThat(turns.owed(OutboxPriorityTurns.LOW)).isZero();
   }
 
+  /** A flood of the HIGH class in the same claim pays for nothing the LOW class is owed. */
+  @Test
+  void anotherClassesRowsLeased_payForNoOwedRow() {
+    OutboxPriorityTurns turns = turns();
+    for (int claim = 1; claim <= 9; claim++) {
+      turns.owe(1, false);
+      settle(turns, List.of(), Set.of(), Set.of(), NO_SWEEP);
+    }
+    turns.owe(1, false);
+    assertThat(turns.owed(OutboxPriorityTurns.LOW)).isEqualTo(1);
+    Pick urgent = pick(9, null, OutboxPriorityTurns.HIGH, 1, null);
+    settle(turns, List.of(urgent), Set.of(), Set.of(9L), NO_SWEEP);
+    turns.owe(1, false);
+    assertThat(turns.owed(OutboxPriorityTurns.LOW)).isEqualTo(1);
+  }
+
+  /**
+   * While the pod leaves rows, the ids read on from are those of the class's rows WITHOUT a key: a
+   * row with a key and a high id, gone through between them, would skip every row below its id.
+   */
+  @Test
+  void theIdReadOnFrom_isOfARowWithoutAKey_whateverKeyedRowsLieBetween() {
+    OutboxPriorityTurns turns = turns();
+    turns.owe(1, true);
+    settle(
+        turns,
+        List.of(
+            pick(5, null, OutboxPriorityTurns.HIGH, 1, null),
+            pick(90, "k", OutboxPriorityTurns.HIGH, 2, 1),
+            pick(6, null, OutboxPriorityTurns.HIGH, 3, null)),
+        Set.of(6L), // the room filled after the row with a key
+        Set.of(90L),
+        NO_SWEEP);
+    assertThat(turns.idCursor(OutboxPriorityTurns.HIGH)).isEqualTo(5L);
+    assertThat(turns.cursor(OutboxPriorityTurns.HIGH)).isEqualTo("k");
+  }
+
   @Test
   void aClassesCursor_movesToTheLastKeyOfItsOwnWalk_andOnlyItsOwn() {
     OutboxPriorityTurns turns = turns();
