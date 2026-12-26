@@ -41,6 +41,8 @@ class OutboxOnboardingIT {
   private static final String RELEASED_1_3_0_CHANGELOG = "db/changelog-1.3.0/opentmf-outbox.sql";
   private static final String RELEASED_1_11_0_CHANGELOG =
       "db/changelog-1.11.0/opentmf-outbox.sql";
+  private static final String RELEASED_1_12_0_CHANGELOG =
+      "db/changelog-1.12.0/opentmf-outbox.sql";
   private static final List<String> LIBRARY_COLUMNS =
       List.of(
           "client_profile",
@@ -53,7 +55,8 @@ class OutboxOnboardingIT {
           "lane",
           "ordering_key",
           "sending_since",
-          "key_token");
+          "key_token",
+          "priority");
 
   private static String urlFor(String database) {
     return postgres.getJdbcUrl().replaceAll("/[^/?]+(\\?|$)", "/" + database + "$1");
@@ -216,7 +219,8 @@ class OutboxOnboardingIT {
             Map.entry("007-outbox-sending-since", "EXECUTED"),
             Map.entry("008-outbox-claim-plan-fences", "EXECUTED"),
             Map.entry("009-outbox-key-token", "EXECUTED"),
-            Map.entry("010-outbox-aggregate-lookup", "EXECUTED"));
+            Map.entry("010-outbox-aggregate-lookup", "EXECUTED"),
+            Map.entry("011-outbox-priority", "EXECUTED"));
     assertThat(columnNullability(url)).containsKeys(LIBRARY_COLUMNS.toArray(String[]::new));
     assertThat(pendingIndexPredicate(url))
         .contains("relayed_on IS NULL")
@@ -258,7 +262,8 @@ class OutboxOnboardingIT {
             Map.entry("007-outbox-sending-since", "EXECUTED"),
             Map.entry("008-outbox-claim-plan-fences", "EXECUTED"),
             Map.entry("009-outbox-key-token", "EXECUTED"),
-            Map.entry("010-outbox-aggregate-lookup", "EXECUTED"));
+            Map.entry("010-outbox-aggregate-lookup", "EXECUTED"),
+            Map.entry("011-outbox-priority", "EXECUTED"));
     assertThat(columnNullability(url)).containsKeys(LIBRARY_COLUMNS.toArray(String[]::new));
     assertThat(pendingIndexPredicate(url)).contains("parked_on IS NULL");
     assertThat(indexDefinition(url, "ix_outbox_claimed_until")).isNotNull(); // 1.2.0-F + 004
@@ -300,7 +305,8 @@ class OutboxOnboardingIT {
             Map.entry("007-outbox-sending-since", "EXECUTED"),
             Map.entry("008-outbox-claim-plan-fences", "EXECUTED"),
             Map.entry("009-outbox-key-token", "EXECUTED"),
-            Map.entry("010-outbox-aggregate-lookup", "EXECUTED"));
+            Map.entry("010-outbox-aggregate-lookup", "EXECUTED"),
+            Map.entry("011-outbox-priority", "EXECUTED"));
     Map<String, Boolean> nullability = columnNullability(url);
     assertThat(nullability)
         .containsKeys(LIBRARY_COLUMNS.toArray(String[]::new))
@@ -329,14 +335,14 @@ class OutboxOnboardingIT {
     // the two recorded rows are UNTOUCHED (same filename identity, same checksum, still
     // EXECUTED - not re-run, not re-inserted under another path) and 003 + 004 were added
     List<String> after = rawRows(url);
-    assertThat(after).hasSize(10).startsWith(recordedBy110.toArray(String[]::new));
+    assertThat(after).hasSize(11).startsWith(recordedBy110.toArray(String[]::new));
     assertThat(after.get(2))
         .startsWith("003-outbox-policy-reference-onboarding|")
         .endsWith("|EXECUTED");
     assertThat(columnNullability(url)).containsKeys("parked_on", "reference", "claimed_until");
     // and a second run is a no-op (003/004 are idempotent and recorded)
     liquibaseUpdate(url, LIBRARY_CHANGELOG);
-    assertThat(changelogRows(url)).hasSize(10);
+    assertThat(changelogRows(url)).hasSize(11);
   }
 
   /**
@@ -357,7 +363,7 @@ class OutboxOnboardingIT {
     liquibaseUpdate(url, LIBRARY_CHANGELOG);
 
     List<String> after = rawRows(url);
-    assertThat(after).hasSize(10).startsWith(recordedBy130.toArray(String[]::new));
+    assertThat(after).hasSize(11).startsWith(recordedBy130.toArray(String[]::new));
     assertThat(after.get(5)).startsWith("006-outbox-lane-gauge-indexes|").endsWith("|EXECUTED");
     assertThat(after.get(6)).startsWith("007-outbox-sending-since|").endsWith("|EXECUTED");
     assertThat(after.get(7)).startsWith("008-outbox-claim-plan-fences|").endsWith("|EXECUTED");
@@ -379,7 +385,7 @@ class OutboxOnboardingIT {
     assertThat(indexDefinition(url, "ix_outbox_open_since")).isNull(); // replaced
     assertThat(invalidIndexes(url)).isZero();
     liquibaseUpdate(url, LIBRARY_CHANGELOG);
-    assertThat(changelogRows(url)).hasSize(10);
+    assertThat(changelogRows(url)).hasSize(11);
   }
 
   /**
@@ -406,7 +412,7 @@ class OutboxOnboardingIT {
     liquibaseUpdate(url, LIBRARY_CHANGELOG);
 
     List<String> after = rawRows(url);
-    assertThat(after).hasSize(10).startsWith(recordedBy1110.toArray(String[]::new));
+    assertThat(after).hasSize(11).startsWith(recordedBy1110.toArray(String[]::new));
     assertThat(after.get(8)).startsWith("009-outbox-key-token|").endsWith("|EXECUTED");
     assertThat(after.get(9)).startsWith("010-outbox-aggregate-lookup|").endsWith("|EXECUTED");
     assertThat(indexDefinition(url, "ix_outbox_aggregate"))
@@ -428,7 +434,61 @@ class OutboxOnboardingIT {
       assertThat(rs.getString(3)).as("no database default").isNull();
     }
     liquibaseUpdate(url, LIBRARY_CHANGELOG);
-    assertThat(changelogRows(url)).hasSize(10);
+    assertThat(changelogRows(url)).hasSize(11);
+  }
+
+  /**
+   * 1.13.0 over a database the RELEASED 1.12.0 changelog migrated: 001-010 keep their recorded
+   * checksums and 011 adds the nullable priority with no default - a row booked before keeps a
+   * null priority, which is served as NORMAL - and no index; a second run is a no-op.
+   */
+  @Test
+  void aDatabaseMigratedByTheReleased1120Changelog_gainsThePriority_withItsChecksumsIntact()
+      throws Exception {
+    String url = freshDatabase("from1120");
+    liquibaseUpdate(url, LIBRARY_CHANGELOG, releasedChangelogRoot(RELEASED_1_12_0_CHANGELOG));
+    List<String> recordedBy1120 = rawRows(url);
+    assertThat(recordedBy1120).hasSize(10);
+    execute(
+        url,
+        "insert into outbox (aggregate_type, aggregate_id, event_type, destination, payload,"
+            + " created_on, attempts, next_attempt_on) values ('a', 'b', 'c', 'd', '{}', now(), 0,"
+            + " now())");
+    long indexesBefore = indexCount(url);
+
+    liquibaseUpdate(url, LIBRARY_CHANGELOG);
+
+    List<String> after = rawRows(url);
+    assertThat(after).hasSize(11).startsWith(recordedBy1120.toArray(String[]::new));
+    assertThat(after.get(10)).startsWith("011-outbox-priority|").endsWith("|EXECUTED");
+    assertThat(columnNullability(url)).containsEntry("priority", true);
+    assertThat(indexCount(url)).as("011 builds no index").isEqualTo(indexesBefore);
+    try (Connection c =
+            DriverManager.getConnection(url, postgres.getUsername(), postgres.getPassword());
+        Statement st = c.createStatement();
+        ResultSet rs =
+            st.executeQuery(
+                "select count(*) filter (where priority is null), count(*),"
+                    + " (select column_default from information_schema.columns where table_name ="
+                    + " 'outbox' and column_name = 'priority') from outbox")) {
+      rs.next();
+      assertThat(rs.getLong(1)).as("a row booked before 011 keeps a null priority").isEqualTo(1);
+      assertThat(rs.getLong(2)).isEqualTo(1);
+      assertThat(rs.getString(3)).as("no database default").isNull();
+    }
+    liquibaseUpdate(url, LIBRARY_CHANGELOG);
+    assertThat(changelogRows(url)).hasSize(11);
+  }
+
+  private long indexCount(String url) throws Exception {
+    try (Connection c =
+            DriverManager.getConnection(url, postgres.getUsername(), postgres.getPassword());
+        Statement st = c.createStatement();
+        ResultSet rs =
+            st.executeQuery("select count(*) from pg_indexes where tablename = 'outbox'")) {
+      rs.next();
+      return rs.getLong(1);
+    }
   }
 
   /**
@@ -448,7 +508,7 @@ class OutboxOnboardingIT {
     liquibaseUpdate(url, LIBRARY_CHANGELOG);
 
     List<String> after = rawRows(url);
-    assertThat(after).hasSize(10).startsWith(recordedBy121.toArray(String[]::new));
+    assertThat(after).hasSize(11).startsWith(recordedBy121.toArray(String[]::new));
     assertThat(after.get(3)).startsWith("004-outbox-claim-lease|").endsWith("|EXECUTED");
     assertThat(after.get(4))
         .startsWith("005-outbox-gauge-and-prune-indexes|")
@@ -485,6 +545,6 @@ class OutboxOnboardingIT {
     assertThat(indexDefinition(url, "ix_outbox_claimed_until")).doesNotContain("cancelled_on");
     assertThat(invalidIndexes(url)).isZero(); // the concurrent builds all completed
     liquibaseUpdate(url, LIBRARY_CHANGELOG);
-    assertThat(changelogRows(url)).hasSize(10);
+    assertThat(changelogRows(url)).hasSize(11);
   }
 }
