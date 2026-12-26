@@ -1906,8 +1906,18 @@ statement:
 alter table outbox add column if not exists priority varchar(16);
 ```
 
-Pods of 1.12.0 keep working on the table with the column: they neither read
-nor write it, so the column goes first and the pods roll after it.
+The column goes first and the pods roll after it. Pods of 1.12.0 keep relaying
+on the table with the column - **and may send a few rows twice as it
+arrives.** They do not use the column, but their claims and their booking read
+the whole row, and a pooled connection holds these statements prepared for the
+table without it. PostgreSQL refuses each such statement once per connection
+("cached plan must not change result type"): a claim that is refused runs
+again, but a booking refused behind a send that succeeded leaves the row to its
+lease, and it is sent once more, with the same idempotency key. Measured with a
+1.12.0 pod relaying 1,500 rows while the column was added: nine rows, one for
+each connection that had booked before, were sent twice; none was lost. The
+columns that came with 1.9.0 and 1.12.0 had the same exposure (by reading, not
+measured). **Roll at a low backlog.**
 
 **Third, only to use the classes:** give rows a class at append
 (`OutboxAppend.withPriority`), include

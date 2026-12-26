@@ -6,7 +6,8 @@
 property, `priority`, on `OutboxRow` - a string (`HIGH`, `NORMAL`, `LOW`) or null, not required.
 It is an addition to the service's own contract: a MINOR of it. And regenerate a schema snapshot:
 one changeset joins the changelog, `011-outbox-priority`. README "Upgrading to 1.13.0" has the
-steps.
+steps. **Roll at a low backlog:** as the column arrives, a pod of 1.12.0 may send a few rows twice,
+at most one for each of its pooled connections, with the same idempotency key.
 
 ### Added
 
@@ -126,9 +127,10 @@ steps.
 - The build accepts Maven 3.9.x or 3.10.x (3.9.x only before).
 - The invariants suite's two cases of a slow receiver's backlog beside a healthy receiver's
   rows, switched off since they were written, run with every build, and a third holds a
-  receiver that mostly answers, then fails every request slowly, then answers again; nine
-  scenarios (twelve cases) cover the priority classes. `-Dit.slow-receiver.after-failures=0` and
-  `-Dit.priority.enabled=false` run them without the limit and without the classes.
+  receiver that mostly answers, then fails every request slowly, then answers again; ten
+  scenarios (thirteen cases) cover the priority classes and the roll-out over 1.12.0.
+  `-Dit.slow-receiver.after-failures=0` and `-Dit.priority.enabled=false` run them without the
+  limit and without the classes.
 - `OutboxSkippedRowsIT` counts, on PostgreSQL, the claims a row waits behind a backlog that is
   left - a limited receiver's or a paused transport's, with keys and without, with the classes
   off and on - and the claims a pass spends on classes with nothing to serve.

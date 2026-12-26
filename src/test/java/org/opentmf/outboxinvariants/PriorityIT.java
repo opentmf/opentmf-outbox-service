@@ -18,8 +18,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.TreeMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.MethodOrderer;
+import org.junit.jupiter.api.Order;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestMethodOrder;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.opentmf.outbox.OutboxAppend;
@@ -41,6 +45,7 @@ import org.opentmf.outboxinvariants.Receiver.Step;
  * are then red - the proof that they see the classes - and P4 stays green: key order holds with
  * and without them.
  */
+@TestMethodOrder(MethodOrderer.OrderAnnotation.class)
 class PriorityIT {
 
   private static final Duration END = Duration.ofMinutes(2);
@@ -375,7 +380,19 @@ class PriorityIT {
           "inv:p8/", Script.concurrent().latency(Duration.ofMillis(20), Duration.ofMillis(60)));
       s.startPod("pod-on", "opentmf.outbox.priority.enabled=true");
       s.startPod("pod-off", "opentmf.outbox.priority.enabled=false");
-      s.startPreviousReleasePod("pod-previous", "inv:p8/;latency=PT0.04S");
+      ChildPod previous = s.startPreviousReleasePod("pod-previous", "inv:p8/;latency=PT0.04S");
+      // a started pod is not yet a pod at work: on a loaded machine the two others had sent all
+      // 1,200 rows before its first claim
+      AtomicInteger round = new AtomicInteger();
+      await()
+          .atMost(Duration.ofSeconds(60))
+          .pollInterval(Duration.ofMillis(250))
+          .until(
+              () -> {
+                String warmUp = "inv:p8/warm-" + round.incrementAndGet() + "-";
+                Scenario.insertConcurrent(warmUp, 40, 1);
+                return !previous.started().isEmpty();
+              });
       Scenario.insertConcurrent("inv:p8/a-low-", 300, 1, "LOW", true);
       Scenario.sql(
           """
@@ -391,7 +408,8 @@ class PriorityIT {
       Map<String, List<Delivery>> byKey = new HashMap<>();
       Map<String, Long> byPod = new TreeMap<>();
       for (Delivery d : firstSends()) {
-        if (d.destination().startsWith("inv:p8/")) {
+        if (d.destination().startsWith("inv:p8/")
+            && !d.destination().startsWith("inv:p8/warm-")) {
           byPod.merge(d.pod(), 1L, Long::sum);
         }
         if (d.destination().startsWith("inv:p8/mixed-")) {
@@ -530,6 +548,57 @@ class PriorityIT {
       }
       if (probes > 20) {
         f.add("P7", probes + " rows were sent over the paused transport: more than its probes");
+      }
+      f.assertNone();
+    }
+  }
+
+  /**
+   * P10: THE COLUMN ARRIVES UNDER A POD OF THE PREVIOUS RELEASE, as in a rolling upgrade: its
+   * pooled connections hold statements prepared on the table without it. A server-prepared
+   * statement that returns the whole row then fails ONCE per connection ("cached plan must not
+   * change result type"): a claim that fails runs again, a booking that fails behind a send that
+   * succeeded leaves the row to its lease, and it is sent once more. No row is lost, none parks.
+   * Runs last: Liquibase remembers in the JVM that a changelog is up to date, so no later scenario
+   * would build again what this one takes back.
+   */
+  @Test
+  @Order(Integer.MAX_VALUE)
+  void p10_theColumnAddedUnderAPodOfThePreviousRelease_losesNoRow_andSendsSomeTwice() {
+    try (Scenario s = Scenario.start("P10-column-under-load", 0)) {
+      s.startPod("pod-migrate").close(); // the schema of this release...
+      Scenario.sql("alter table outbox drop column priority"); // ...taken back to the previous one
+      Scenario.sql(
+          "delete from databasechangelog where id = 'priority-001-claim-and-gauge-indexes'");
+      try {
+        s.startPreviousReleasePod("pod-previous", "inv:p10/;latency=PT0.02S;lease=PT5S");
+        Scenario.insertConcurrent("inv:p10/", 1_500, 1);
+        await()
+            .atMost(Duration.ofSeconds(60))
+            .until(() -> Scenario.count("relayed_on is not null") >= 500);
+      } finally {
+        Scenario.sql("alter table outbox add column if not exists priority varchar(16)");
+      }
+      long relayedBefore = Scenario.count("relayed_on is not null");
+      Findings f = s.finish(END, Expect.strict().atLeastOnce().skipStarvation());
+      Map<Long, Integer> sends = new HashMap<>();
+      Receiver.deliveries().stream()
+          .filter(d -> d.destination().startsWith("inv:p10/"))
+          .forEach(d -> sends.merge(d.rowId(), 1, Integer::sum));
+      long twice = sends.values().stream().filter(n -> n > 1).count();
+      int most = sends.values().stream().mapToInt(Integer::intValue).max().orElse(0);
+      f.figure(
+          "the column added after %d of 1500 rows; %d rows sent more than once, %d times at most"
+              .formatted(relayedBefore, twice, most));
+      System.out.println("INVARIANTS: P10 " + String.join("; ", f.figures));
+      if (relayedBefore >= 1_500) {
+        f.add("P10", "every row had left before the column came: the cell proved nothing");
+      }
+      if (twice == 0) {
+        f.add("P10", "no booking was refused: the cell proved nothing");
+      }
+      if (sends.size() != 1_500) {
+        f.add("P10", "%d of the 1500 rows were sent".formatted(sends.size()));
       }
       f.assertNone();
     }
