@@ -19,6 +19,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.opentmf.outbox.OutboxBooking;
@@ -111,6 +112,12 @@ class OutboxRelayWorker {
    */
   static final int SKIP_WINDOW = 10;
 
+  /**
+   * The rows a CONCURRENT claim reads at most while this pod leaves rows (1.13.0), unless its room
+   * is larger: they are locked and loaded with their payloads.
+   */
+  static final int SKIP_ROWS_MAX = 1_000;
+
   private final OutboxEventRepository repository;
   private final OutboxPublisherRouter router;
   private final OutboxBackoff backoff;
@@ -145,6 +152,9 @@ class OutboxRelayWorker {
    * above this id. 0 = from the first; relay thread only.
    */
   private long idCursor;
+
+  /** While the pod leaves rows: whether the rows without a key have the next claim's first turn. */
+  private boolean unkeyedNext;
 
   /**
    * The claim by priority class's cursors and owed rows (1.13.0) - relay thread only, and made by
@@ -437,6 +447,7 @@ class OutboxRelayWorker {
       return claimConcurrentPastSkipped(now, room);
     }
     idCursor = 0;
+    unkeyedNext = false;
     List<OutboxEvent> rows = new ArrayList<>(repository.claimConcurrent(now, keyCursor, room));
     String lastKey = wrapWhenTheKeysRanOut(rows, now, room);
     List<Leased> leased = new ArrayList<>();
@@ -483,14 +494,16 @@ class OutboxRelayWorker {
    * The CONCURRENT claim while this pod LEAVES rows (1.13.0): a transport is paused here ({@link
    * #takes}) or a receiver limited ({@link OutboxSlowReceivers}). It reads up to {@link
    * #SKIP_WINDOW} times the room of keyed heads, on from the key cursor, and as many rows without
-   * a key, on from an id cursor of their own ({@link OutboxSkippingClaimSql}), goes through the two
-   * in turns and leases at most the room. Each cursor moves past the rows gone through, taken or
-   * left, and the rows after them keep their turn: a backlog that is left, with keys or without,
-   * hides another row for as many claims as it holds windows, never for good. Full only when it
-   * filled the room, so a pass of rows left never makes the relay claim again at once.
+   * a key, on from an id cursor of their own ({@link OutboxSkippingClaimSql}) - half of {@link
+   * #SKIP_ROWS_MAX} of each at most, or the room when that is larger - goes through the two in
+   * turns, a turn ending with a row taken ({@link OutboxTwoKinds}), and leases at most the room.
+   * Each cursor moves past the rows gone through, taken or left, and the rows after them keep their
+   * turn: a backlog that is left, with keys or without, hides another row for as many claims as it
+   * holds windows, never for good. Full only when it filled the room, so a pass of rows left never
+   * makes the relay claim again at once.
    */
   private Claimed claimConcurrentPastSkipped(OffsetDateTime now, int room) {
-    int window = room * SKIP_WINDOW;
+    int window = skipWindow(room, SKIP_ROWS_MAX / 2);
     List<OutboxEvent> keyed =
         new ArrayList<>(repository.claimKeyedPastSkipped(now, keyCursor, window));
     String lastKey = wrapWhenTheKeysRanOut(keyed, now, window);
@@ -507,46 +520,49 @@ class OutboxRelayWorker {
       unkeyed.addAll(
           repository.claimUnkeyedPastSkipped(now, 0, idCursor, window - unkeyed.size()));
     }
-    List<OutboxEvent> candidates = claimableHere(inTurns(keyed, unkeyed), now);
+    OutboxTwoKinds kinds =
+        new OutboxTwoKinds(
+            claimableHere(Stream.concat(keyed.stream(), unkeyed.stream()).toList(), now),
+            unkeyedNext);
     List<Leased> leased = new ArrayList<>();
-    int taken = leaseTaken(candidates, room, Lane.CONCURRENT, now, leased, new HashMap<>());
+    leaseInTurns(kinds, room, now, leased, new HashMap<>());
+    unkeyedNext = kinds.unkeyedNext();
     List<List<Leased>> runs = keyRuns(leased, room - leased.size(), now);
     List<Leased> all = runs.stream().flatMap(List::stream).toList();
     stampAll(all);
-    List<OutboxEvent> seen = candidates.subList(0, taken);
-    List<OutboxEvent> unseen = candidates.subList(taken, candidates.size());
-    if (unseen.stream().allMatch(row -> row.getOrderingKey() == null)) {
+    if (kinds.left(false).isEmpty()) {
       keyCursor = lastKey != null ? lastKey : keyCursor;
-    } else {
-      seen.stream()
-          .map(OutboxEvent::getOrderingKey)
-          .filter(Objects::nonNull)
-          .reduce((first, second) -> second)
-          .ifPresent(key -> keyCursor = key);
+    } else if (kinds.lastKeyed() != null) {
+      keyCursor = kinds.lastKeyed().getOrderingKey();
     }
-    if (unseen.stream().allMatch(row -> row.getOrderingKey() != null)) {
+    if (kinds.left(true).isEmpty()) {
       idCursor = unkeyed.isEmpty() ? 0 : unkeyed.get(unkeyed.size() - 1).getId();
-    } else {
-      seen.stream()
-          .filter(row -> row.getOrderingKey() == null)
-          .reduce((first, second) -> second)
-          .ifPresent(row -> idCursor = row.getId());
+    } else if (kinds.lastUnkeyed() != null) {
+      idCursor = kinds.lastUnkeyed().getId();
     }
     return new Claimed(all, leased.size() >= room, runs);
   }
 
-  /** The two lists as one, a row of each in turn, each in its own order. */
-  private static List<OutboxEvent> inTurns(List<OutboxEvent> some, List<OutboxEvent> others) {
-    List<OutboxEvent> both = new ArrayList<>(some.size() + others.size());
-    for (int i = 0; i < Math.max(some.size(), others.size()); i++) {
-      if (i < some.size()) {
-        both.add(some.get(i));
-      }
-      if (i < others.size()) {
-        both.add(others.get(i));
-      }
+  /**
+   * The rows of a window while this pod leaves rows: {@link #SKIP_WINDOW} times the room, {@code
+   * most} at most - but never fewer than the room.
+   */
+  private static int skipWindow(int room, int most) {
+    return Math.min(room * SKIP_WINDOW, Math.max(room, most));
+  }
+
+  /** Leases rows of the two kinds in turns, a turn ending with a row taken, up to {@code upTo}. */
+  private void leaseInTurns(
+      OutboxTwoKinds kinds,
+      int upTo,
+      OffsetDateTime now,
+      List<Leased> leased,
+      Map<String, Integer> slotsLeft) {
+    // asked for a turn only while there is room: a full claim leaves the next turn as it is
+    while (leased.size() < upTo && kinds.anyLeft()) {
+      List<OutboxEvent> rows = kinds.turn();
+      kinds.over(leaseTaken(rows, leased.size() + 1, Lane.CONCURRENT, now, leased, slotsLeft));
     }
-    return both;
   }
 
   /**
@@ -561,10 +577,11 @@ class OutboxRelayWorker {
    * order; an urgent row brings the rows of its key before it along.
    *
    * <p>While this pod leaves rows (a transport paused, a receiver limited here) the claim reads a
-   * window of {@link #SKIP_WINDOW} times the room, a third of it kept for each class, and goes
-   * through it class by class: first until each lower class has the rows it is owed, counted in
-   * rows TAKEN, then the most urgent class first. So the rows left of one class neither hide the
-   * others nor use up a share.
+   * window of {@link #SKIP_WINDOW} times the room - {@link #SKIP_ROWS_MAX} rows at most, or the
+   * room when that is larger - a third of it kept for each class, and goes through it class by
+   * class, the rows with a key and those without in turns ({@link OutboxTwoKinds}): first until
+   * each lower class has the rows it is owed, counted in rows TAKEN, then the most urgent class
+   * first. So the rows left of one class neither hide the others nor use up a share.
    *
    * <p>The rows are handed over most urgent class first. Full when it filled the room, or when a
    * class's walk stopped at its step bound with keys still ahead: the relay then claims again at
@@ -575,7 +592,7 @@ class OutboxRelayWorker {
       turns = new OutboxPriorityTurns(properties.getPriority().getReservedShare());
     }
     boolean skipping = anyLimited() || anyPaused();
-    int limit = skipping ? room * SKIP_WINDOW : room;
+    int limit = skipping ? skipWindow(room, SKIP_ROWS_MAX) : room;
     turns.owe(room, skipping);
     OutboxPriorityTurns.Reached reached = new OutboxPriorityTurns.Reached();
     List<Pick> picks = pickByClass(now, limit, skipping, reached);
@@ -647,11 +664,15 @@ class OutboxRelayWorker {
       int room,
       OffsetDateTime now,
       List<Leased> leased) {
-    Map<Integer, List<OutboxEvent>> left = new HashMap<>();
-    candidates.forEach(
-        row ->
-            left.computeIfAbsent(byId.get(row.getId()).walk(), walk -> new ArrayList<>())
-                .add(row));
+    Map<Integer, OutboxTwoKinds> classes = new HashMap<>();
+    for (int walk = OutboxPriorityTurns.HIGH; walk <= OutboxPriorityTurns.LOW; walk++) {
+      int own = walk;
+      classes.put(
+          walk,
+          new OutboxTwoKinds(
+              candidates.stream().filter(row -> byId.get(row.getId()).walk() == own).toList(),
+              turns.unkeyedNext(walk)));
+    }
     Map<String, Integer> slotsLeft = new HashMap<>();
     for (int turn = OutboxPriorityTurns.NORMAL;
         turn <= OutboxPriorityTurns.LOW + OutboxPriorityTurns.LOW;
@@ -659,12 +680,11 @@ class OutboxRelayWorker {
       boolean owed = turn <= OutboxPriorityTurns.LOW; // NORMAL, LOW; then HIGH, NORMAL, LOW
       int walk = owed ? turn : turn - OutboxPriorityTurns.LOW;
       int upTo = owed ? Math.min(room, leased.size() + turns.owed(walk)) : room;
-      List<OutboxEvent> rows = left.getOrDefault(walk, List.of());
-      int seen = leaseTaken(rows, upTo, Lane.CONCURRENT, now, leased, slotsLeft);
-      left.put(walk, rows.subList(seen, rows.size()));
+      leaseInTurns(classes.get(walk), upTo, now, leased, slotsLeft);
     }
-    return left.values().stream()
-        .flatMap(List::stream)
+    classes.forEach((walk, kinds) -> turns.unkeyedNext(walk, kinds.unkeyedNext()));
+    return classes.values().stream()
+        .flatMap(kinds -> Stream.concat(kinds.left(false).stream(), kinds.left(true).stream()))
         .map(OutboxEvent::getId)
         .collect(Collectors.toSet());
   }

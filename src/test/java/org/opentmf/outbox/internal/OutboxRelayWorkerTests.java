@@ -9,8 +9,10 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.contains;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.longThat;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.atLeastOnce;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
@@ -58,6 +60,7 @@ import java.util.stream.Stream;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.opentmf.outbox.OutboxBooking;
@@ -3789,6 +3792,166 @@ class OutboxRelayWorkerTests {
           .hasSize(2 * claim)
           .contains(9L + claim, 19L + claim);
     }
+  }
+
+  /**
+   * A room of one - a busy lane frees one slot at a time: healthy keyed rows fill it at every
+   * claim, and the row without a key behind a limited receiver's backlog is still reached.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void inARoomOfOne_healthyKeyedRows_doNotHideARowWithoutAKey(boolean byClass) {
+    if (byClass) {
+      theClassesOn();
+    }
+    theSlowReceiverLimit(2);
+    OutboxConcurrentLane one = new OutboxConcurrentLane(2, 1, false, Duration.ofSeconds(5));
+    try {
+      OutboxRelayWorker busy = workerOn(one);
+      List<Long> sent = hFails(true);
+      for (long id = 1; id <= 2; id++) {
+        to(id, "h/" + id);
+        busy.relayBatch(false);
+        idle(one, 2);
+      }
+      CountDownLatch answer = new CountDownLatch(1);
+      doAnswer(
+              inv -> {
+                OutboxEvent row = inv.getArgument(0);
+                sent.add(row.getId());
+                if (row.getDestination().startsWith("h/")) {
+                  answer.await(10, TimeUnit.SECONDS);
+                }
+                return null;
+              })
+          .when(publisher)
+          .deliver(any());
+      to(3L, "h/3");
+      busy.relayBatch(false); // h's one slot is held from now on
+      idle(one, 1);
+      for (long id = 100; id < 120; id++) {
+        concurrent(id, null).setDestination("h/" + id);
+        to(id + 100, "g/" + (id + 100));
+      }
+      concurrent(300L, null).setDestination("g/300");
+
+      for (int claim = 1; claim <= 8; claim++) {
+        busy.relayBatch(false);
+        idle(one, 1);
+      }
+
+      assertThat(sent).contains(300L).doesNotContain(100L, 119L);
+      answer.countDown();
+      idle(one, 2);
+    } finally {
+      one.close();
+    }
+  }
+
+  /**
+   * The rows a claim reads while the pod leaves rows are bounded: they are locked and loaded with
+   * their payloads. Up to a room of fifty it reads ten times its room of each kind; a room of a
+   * hundred reads a thousand rows in all, not two; a larger room than the bound reads its room.
+   */
+  @ParameterizedTest
+  @CsvSource({"49, 490, 490", "50, 500, 500", "100, 500, 1000", "1200, 1200, 1200"})
+  void theRowsAClaimReadsPast_areBounded(int room, int ofEachKind, int byClass) {
+    theSlowReceiverLimit(2);
+    OutboxConcurrentLane large =
+        new OutboxConcurrentLane(room, room, false, Duration.ofSeconds(5));
+    try {
+      OutboxRelayWorker roomy = workerOn(large);
+      hFails(true);
+      to(1L, "h/1");
+      to(2L, "h/2");
+      roomy.relayBatch(false);
+      idle(large, room);
+      roomy.relayBatch(false);
+      theClassesOn();
+      roomy.relayBatch(false);
+
+      verify(repository).claimKeyedPastSkipped(any(), any(), eq(ofEachKind));
+      verify(repository).claimUnkeyedPastSkipped(any(), eq(0L), anyLong(), eq(ofEachKind));
+      verify(repository).claimByPriority(any(), eq(byClass), any(), any(), any(), eq(true));
+    } finally {
+      large.close();
+    }
+  }
+
+  /**
+   * Whose turn it is is forgotten once the pod leaves nothing: the last leaving claim took a row
+   * with a key, so one without was next - and when the pod next leaves rows a key is first again.
+   */
+  @Test
+  void onceNoReceiverIsLimited_theFirstTurnIsAKeysAgain() {
+    theSlowReceiverLimit(2);
+    OutboxConcurrentLane one = new OutboxConcurrentLane(2, 1, false, Duration.ofSeconds(5));
+    try {
+      OutboxRelayWorker busy = workerOn(one);
+      hFails(true);
+      for (long id = 1; id <= 2; id++) {
+        to(id, "h/" + id);
+        busy.relayBatch(false);
+        idle(one, 2);
+      }
+      doReturn(null).when(publisher).deliver(any());
+      to(3L, "h/3");
+      busy.relayBatch(false); // a leaving claim takes it, and its success ends the limit
+      idle(one, 2);
+      verify(repository).claimKeyedPastSkipped(any(), any(), anyInt());
+      clearInvocations(repository);
+      hFails(true);
+      for (long id = 4; id <= 5; id++) {
+        to(id, "h/" + id);
+        busy.relayBatch(false);
+        idle(one, 2);
+      }
+      verify(repository, times(2)).claimConcurrent(any(), any(), anyInt()); // no limit there
+      OutboxEvent unkeyed = concurrent(10L, null);
+      unkeyed.setDestination("g/10");
+      OutboxEvent keyed = to(11L, "g/11");
+
+      busy.relayBatch(false);
+      idle(one, 2);
+
+      assertThat(keyed.getRelayedOn()).isNotNull();
+      assertThat(unkeyed.getRelayedOn()).isNull();
+      verify(repository).claimKeyedPastSkipped(any(), any(), anyInt()); // limited again
+    } finally {
+      one.close();
+    }
+  }
+
+  /**
+   * Once the pod leaves nothing the rows without a key are read from the first again: when it next
+   * leaves rows, the id cursor of the time before is forgotten.
+   */
+  @Test
+  void onceNoReceiverIsLimited_theIdCursorIsBackAtTheFirstRow() {
+    theSlowReceiverLimit(2);
+    hFails(true);
+    to(1L, "h/1");
+    to(2L, "h/2");
+    relay();
+    for (long id = 100; id < 160; id++) {
+      concurrent(id, null).setDestination("h/" + id);
+    }
+    worker.relayBatch(false);
+    idle(lane, 2);
+    doReturn(null).when(publisher).deliver(any()); // h answers: one success of two slots, all back
+    worker.relayBatch(false);
+    idle(lane, 2);
+    verify(repository).claimUnkeyedPastSkipped(any(), longThat(id -> id > 0), anyLong(), eq(20));
+    assertThat(receiversLimited()).isZero();
+    hFails(true);
+    relay(); // the claim of a pod that leaves nothing; its two sends limit h again
+    assertThat(receiversLimited()).isEqualTo(1d);
+    clearInvocations(repository);
+
+    worker.relayBatch(false);
+    idle(lane, 2);
+
+    verify(repository).claimUnkeyedPastSkipped(any(), eq(0L), eq(Long.MAX_VALUE), eq(20));
   }
 
   /** The share of a lower class counts the rows TAKEN: rows the limit leaves do not use it up. */

@@ -80,6 +80,9 @@ final class OutboxPriorityTurns {
   /** The rows without a key, while the pod leaves rows: read on above this id; 0 = the first. */
   private final long[] idCursor = new long[LOW + 1];
 
+  /** While the pod leaves rows: whether the class's rows without a key have the next turn. */
+  private final boolean[] unkeyedNext = new boolean[LOW + 1];
+
   /** Whether the claim under way reads a skip window. */
   private boolean skipping;
 
@@ -106,6 +109,16 @@ final class OutboxPriorityTurns {
   /** The rows the walk's class is owed in the claim under way; none for the HIGH class. */
   int owed(int walk) {
     return owed[walk];
+  }
+
+  /** Whether the class's rows without a key have the next turn; else those with a key. */
+  boolean unkeyedNext(int walk) {
+    return unkeyedNext[walk];
+  }
+
+  /** Kept only while the pod leaves rows: otherwise nothing is left, and no turn to keep. */
+  void unkeyedNext(int walk, boolean next) {
+    unkeyedNext[walk] = skipping && next;
   }
 
   /** The rows of the walk's class without a key are read on above this id. */

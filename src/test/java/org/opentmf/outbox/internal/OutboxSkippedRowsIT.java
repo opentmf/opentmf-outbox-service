@@ -71,12 +71,16 @@ class OutboxSkippedRowsIT {
 
   private static final Set<Long> SENT = ConcurrentHashMap.newKeySet();
 
+  /** What a "hang:" row's send waits for: it holds its slot until the test ends. */
+  private static volatile CountDownLatch hanging = new CountDownLatch(0);
+
   @TestConfiguration
   static class Publishers {
 
     /**
      * "slow:" rows fail after 25 ms at a receiver named slow, "down:" rows at once over the
-     * transport named down; every other row is delivered at once to a receiver named well.
+     * transport named down; a "hang:" row holds its slot, for the receiver slow, until the test
+     * ends; every other row is delivered at once to a receiver named well.
      */
     @Bean
     @Order(Ordered.HIGHEST_PRECEDENCE)
@@ -94,7 +98,10 @@ class OutboxSkippedRowsIT {
 
         @Override
         public String receiver(OutboxEvent event) {
-          return event.getDestination().startsWith("slow:") ? "slow" : "well";
+          String destination = event.getDestination();
+          return destination.startsWith("slow:") || destination.startsWith("hang:")
+              ? "slow"
+              : "well";
         }
 
         @Override
@@ -105,6 +112,13 @@ class OutboxSkippedRowsIT {
         @Override
         public void publish(OutboxEvent event) {
           SENT.add(event.getId());
+          if (event.getDestination().startsWith("hang:")) {
+            try {
+              assertThat(hanging.await(60, TimeUnit.SECONDS)).isTrue();
+            } catch (InterruptedException ex) {
+              Thread.currentThread().interrupt();
+            }
+          }
           if (event.getDestination().startsWith("slow:")) {
             try { // the receiver's time to fail: a timed wait on a latch nobody opens
               assertThat(new CountDownLatch(1).await(25, TimeUnit.MILLISECONDS)).isFalse();
@@ -130,8 +144,11 @@ class OutboxSkippedRowsIT {
   @Autowired private DataSource dataSource;
 
   private final OutboxProperties properties = new OutboxProperties();
-  private final OutboxConcurrentLane lane =
-      new OutboxConcurrentLane(SLOTS, SLOTS, false, Duration.ofSeconds(5));
+  private OutboxConcurrentLane lane;
+
+  /** The lane's slots no hanging send holds. */
+  private int free;
+
   private final OutboxOrderedLane orderedLane = new OutboxOrderedLane(Duration.ofSeconds(5));
   private OutboxRelayWorker worker;
 
@@ -145,6 +162,16 @@ class OutboxSkippedRowsIT {
     properties.getConcurrent().getSlowReceiver().setSlowerThan(Duration.ofMillis(5));
     properties.getClaimPause().setAfterFailures(2);
     properties.getClaimPause().setMax(Duration.ofMinutes(10));
+    aLaneOf(SLOTS, SLOTS);
+  }
+
+  /** A new worker on a lane of {@code slots} slots that claims at most {@code room} rows. */
+  private void aLaneOf(int slots, int room) {
+    if (lane != null) {
+      lane.close();
+    }
+    lane = new OutboxConcurrentLane(slots, room, false, Duration.ofSeconds(5));
+    free = slots;
     worker =
         new OutboxRelayWorker(
             repository,
@@ -163,6 +190,7 @@ class OutboxSkippedRowsIT {
 
   @AfterEach
   void closeTheLanes() {
+    hanging.countDown();
     lane.close();
     orderedLane.close();
   }
@@ -192,15 +220,14 @@ class OutboxSkippedRowsIT {
     await()
         .pollInterval(Duration.ofMillis(1))
         .atMost(Duration.ofSeconds(10))
-        .until(() -> lane.available() == SLOTS && lane.queued() == 0);
+        .until(() -> lane.available() == free && lane.queued() == 0);
     return batch;
   }
 
   /** Two failed sends: the receiver "slow" is limited, or the transport "down" paused, from now. */
   private void leave(String destination) {
-    rows(destination + "0-first-", 2, true, null);
-    claim();
-    assertThat(SENT).hasSize(2);
+    List<Long> first = rows(destination + "0-first-", 2, true, null);
+    claimsUntilSent(first, 2);
   }
 
   /** Claims until every row was sent; how many claims that took - at most {@code bound}. */
@@ -265,6 +292,80 @@ class OutboxSkippedRowsIT {
     behind.addAll(rows("well:", 2, true, "LOW"));
 
     claimsUntilSent(behind, CLAIMS);
+  }
+
+  /**
+   * A small room - what a busy lane gives, a slot or two at a time, and it is busy just when a
+   * receiver is slow. Rows of the other kind, delivered at once, are due at every claim and fill
+   * that room: the backlog left is read past all the same, a window at every claim, and the row
+   * behind it is sent. The slow receiver's one slot is held meanwhile, as its probe holds it.
+   *
+   * @param priority the class of every row, the classes on; "off": the classes off
+   */
+  @ParameterizedTest(name = "room {0}, {1} backlog, keyed={2}, classes {3}")
+  @CsvSource({
+    "1, slow:, false, off",
+    "1, slow:, true, off",
+    "1, down:, false, off",
+    "2, slow:, false, off",
+    "2, slow:, true, off",
+    "1, slow:, false, HIGH",
+    "1, slow:, true, LOW",
+    "1, down:, false, NORMAL",
+    "2, slow:, false, LOW",
+    "2, slow:, true, NORMAL"
+  })
+  void healthyRowsThatFillASmallRoom_doNotHideARowOfTheOtherKindBehindABacklogLeft(
+      int room, String destination, boolean keyed, String priority) {
+    boolean classes = !priority.equals("off");
+    String rowsClass = classes ? priority : null;
+    properties.getPriority().setEnabled(classes);
+    aLaneOf(room + 1, room);
+    leave(destination);
+    holdTheSlowReceiversSlot();
+    int backlog = 200;
+    rows(destination, backlog, keyed, rowsClass);
+    rows("well:", 600, !keyed, rowsClass);
+    List<Long> behind = rows("well:z", 1, keyed, rowsClass);
+
+    // a claim reads ten times its room of each kind; with the classes on, of both together
+    claimsUntilSent(behind, backlog / (classes ? 5 * room : 10 * room) + 10);
+  }
+
+  /** A send to the slow receiver holds its slot from now on: its other rows are left. */
+  private void holdTheSlowReceiversSlot() {
+    hanging = new CountDownLatch(1);
+    List<Long> held = rows("hang:", 1, true, null);
+    free--;
+    claimsUntilSent(held, 3);
+  }
+
+  /**
+   * A row never passes its own key's head: the head's receiver is limited, so the head is left, and
+   * the healthy row behind it in the key waits with it, whatever turns the claims take.
+   */
+  @ParameterizedTest(name = "classes={0}")
+  @ValueSource(booleans = {false, true})
+  void aRowBehindALeftHeadOfItsOwnKey_waitsWithIt(boolean classes) {
+    properties.getPriority().setEnabled(classes);
+    aLaneOf(2, 1);
+    leave("slow:");
+    holdTheSlowReceiversSlot();
+    List<Long> head = rows("slow:", 1, true, "LOW");
+    List<Long> behind = rows("well:", 1, true, "HIGH");
+    jdbc.update(
+        "update outbox set ordering_key = 'one key' where id in (?, ?)",
+        head.get(0),
+        behind.get(0));
+    List<Long> others = rows("well:other", 5, true, null);
+    others.addAll(rows("well:other", 5, false, null));
+
+    claimsUntilSent(others, 20);
+    for (int claim = 0; claim < 5; claim++) {
+      claim();
+    }
+
+    assertThat(SENT).doesNotContainAnyElementsOf(head).doesNotContainAnyElementsOf(behind);
   }
 
   /**
