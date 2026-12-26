@@ -43,6 +43,35 @@ steps.
   plans, under custom and generic plans and in three states of the statistics, and that no
   statement of the relay without classes ever reads a class index.
 
+- **A receiver that hangs or fails slowly holds one CONCURRENT slot per pod - on by default.**
+  A send holds its slot until it ends, so a backlog for a receiver that never answers, or
+  answers its error after seconds, took every slot of every pod, and the rows of the receivers
+  that answer waited behind it (measured on 1.12.0: 2,000 rows for a receiver failing after
+  11 s, two pods of eight slots - the rows of a healthy receiver waited a median of 279 s). Now,
+  after `opentmf.outbox.concurrent.slow-receiver.after-failures` (3) sends to one receiver in a
+  row that failed only after holding their slot longer than `slow-receiver.slower-than` (1 s),
+  that receiver's rows hold ONE slot of the pod; its other rows are left by the claim - not
+  leased, not attempted, no attempt paid, due as before, their keys' order kept - and the other
+  receivers keep the slots. Every successful send doubles the slots it may hold, and with all
+  of them the limit is gone; the rows left are due at once. A receiver is what the publisher
+  names by the new default method `OutboxPublisher.receiver` (null = never limited): the
+  library's HTTP publisher names the address's origin, its Kafka publisher none; a publisher of
+  the service's own is covered once it names its receivers. The new gauge
+  `opentmf.outbox.receivers.limited` counts the receivers a pod limits (0 from the start), and
+  a WARN line names each. `after-failures: 0` switches it off.
+  **Limits, all in README "A receiver that hangs or fails slowly":** the limited receiver's
+  rows go out one at a time per pod and park far later than before; a receiver that mostly
+  fails slowly is held too, also when it answers now and then; the first slow sends still take
+  the slots once, for one send's length; per pod and in memory; one origin is one receiver, so
+  a hung backend behind a gateway that otherwise answers is not limited, and an installation
+  with all its receivers behind one gateway address has one limit for all of them; the
+  CONCURRENT lane only.
+  **Measured** (the invariants suite's F6, the two cases that were red and switched off since
+  they were written): 2,000 rows due for a receiver failing after 11 s - the rows of a healthy
+  receiver beside them waited 88 ms at the median and 9.0 s at most, none past the bound of
+  11 s, the slow receiver holding two of sixteen slots after the first 20 s; 81 ms and 4.7 s
+  with a receiver that never answered. A receiver failing one request in ten was not held.
+
 - **Six meters by priority class,** only with the classes on: `opentmf.outbox.priority.pending`,
   `.parked`, `.in-flight`, `.relay-lag` (gauges), `.relayed` (counter) and `.wait` (timer), each
   three series by `priority` = `high`, `normal`, `low`. They count the CONCURRENT lane's rows

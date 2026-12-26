@@ -710,6 +710,9 @@ opentmf:
                              # send-side lever; size the connection pool above it
       key-run: 8             # rows of one ordering key one claim takes and one slot sends in
                              # order (1.12.0); 1 = one row of a key per claim, as up to 1.11.0
+      slow-receiver:         # a receiver that hangs or fails slowly holds one slot (1.13.0)
+        after-failures: 3    # slow failures to one receiver in a row that limit it; 0 = never
+        slower-than: 1s      # how long a failed send held its slot to count as slow
     kafka:                   # the default Kafka publisher (1.5.0)
       lane: ORDERED          # ORDERED | CONCURRENT - CONCURRENT for per-key order across pods
       ordering-key: AGGREGATE_ID  # on CONCURRENT: AGGREGATE_ID | NONE
@@ -748,6 +751,8 @@ opentmf:
 | `stamp-trace-context` | `boolean` | `true` | A row appended without a `traceparent` header stores the trace context current at the append (1.12.0; see "Append events"). `false` stores only the headers the caller gives, as up to 1.11.0. |
 | `claim-pause.after-failures` | `int` | `5` | Failed sends over one transport in a row (the publisher says the transport was out of reach), with no success between them, after which this pod leaves that transport's rows to the other pods (1.11.0; see "A pod whose transport is down"). `0` switches the pause off. |
 | `claim-pause.max` | `Duration` | `1m` | While paused, the pod takes one probe row: the first `backoff-base` after the pause, each next one twice as long after the one before, never longer apart than this. A paused transport's row due for longer than this is taken anyway - no pod is sending it. Positive (validated at boot). |
+| `concurrent.slow-receiver.after-failures` | `int` | `3` | Sends to one receiver in a row that failed slowly, with no successful send between them, after which that receiver's rows hold ONE CONCURRENT slot of this pod (1.13.0; see "A receiver that hangs or fails slowly"). `0` switches the limit off: the lane of 1.12.0. |
+| `concurrent.slow-receiver.slower-than` | `Duration` | `1s` | How long a failed send held its slot to count as slow. A receiver that refuses at once is never limited. |
 | `priority.enabled` | `boolean` | `false` | Whether the CONCURRENT lane's claim reads the rows' priority classes (1.13.0; see "Priority classes"). `false` = the claim of 1.12.0, a class stored and ignored. `true` needs the indexes of `db/changelog/opentmf-outbox-priority.sql`: the start is refused without them. The ORDERED lane never reads a class. |
 | `priority.reserved-share.normal` | `int` | `20` | Percent of the claimed rows kept for `NORMAL` while it has rows due, over consecutive claims. 1-99 (validated at boot). |
 | `priority.reserved-share.low` | `int` | `10` | The same for `LOW`. 1-99, and the two together below 100: the rest is `HIGH`'s (validated at boot). |
@@ -809,6 +814,7 @@ each gauge by class, each over a class index.
 | `opentmf.outbox.relay-lag` | gauge by `lane` | Seconds the lane's oldest *released* pending row has been deliverable (a held row is not lagging) |
 | `opentmf.outbox.relay.running` | gauge | 1 while THIS pod's relay runs, else 0 (1.12.0) — read in the pod, no database; 0 while the context is stopped or paused, and after a stop whose restart was refused (an ERROR names the thread of the previous run still running); **alert when it reads 0 in a running service** |
 | `opentmf.outbox.claims.paused` | gauge by `transport` | 1 while THIS pod leaves the transport's rows to the other pods after failed sends in a row, else 0 (1.11.0) — read in the pod, no database; a series per transport from its first pause (`kafka` for the library's Kafka publisher); **alert when it stays 1** on one pod while others relay: that pod cannot reach the transport |
+| `opentmf.outbox.receivers.limited` | gauge | How many receivers THIS pod holds to one CONCURRENT send slot after sends in a row that failed slowly (1.13.0) — read in the pod, no database; 0 while every receiver answers, from the start; **alert when it stays above 0**: a receiver hangs or answers its errors late, and its rows go out one at a time per pod (a WARN line names it) |
 | `opentmf.outbox.priority.pending` | gauge by `priority` | CONCURRENT rows of the class not yet relayed nor cancelled, parked and in-flight included (1.13.0, classes on) |
 | `opentmf.outbox.priority.parked` | gauge by `priority` | CONCURRENT rows of the class parked (1.13.0, classes on) |
 | `opentmf.outbox.priority.in-flight` | gauge by `priority` | CONCURRENT rows of the class under a live lease, send not booked yet (1.13.0, classes on) |
@@ -1102,6 +1108,93 @@ marks the pause and the resume; `opentmf.outbox.claims.paused{transport}` reads 
   there), and no pass of skipped rows claimed again at once. Without the window the relay
   claimed again at once over skipped rows (33 times in 4 s); without the unattended rule the
   30 starved.
+
+#### A receiver that hangs or fails slowly (1.13.0)
+
+A send holds its CONCURRENT slot until it ends. A receiver that answers at once - a 2xx, or
+an error - frees the slot in milliseconds; one that accepts the connection and never answers,
+or answers its error after seconds, keeps it for the whole send. Up to 1.12.0 a backlog for
+such a receiver took every slot of every pod, and the rows of the receivers that answer
+waited behind it: with 2,000 rows queued for a receiver that failed after 11 s, the rows of a
+healthy one waited a median of 279 s (two pods, eight slots each); 318 s with a receiver that
+never answered. A receiver that refuses at once does nothing of the kind.
+
+Since 1.13.0 a pod limits such a receiver:
+
+- **When.** A send that fails only after holding its slot longer than
+  `concurrent.slow-receiver.slower-than` (1 s) is a slow failure. After
+  `concurrent.slow-receiver.after-failures` (3) slow failures to one receiver in a row, with
+  no successful send to it between them, the receiver is limited on that pod. A fast failure
+  counts nothing either way; a receiver that refuses at once is never limited, a receiver
+  that answers is never limited.
+- **What.** A limited receiver's rows hold ONE slot of the pod, queued or sending - that one
+  send is also its probe. Its other rows are left by the claim: not leased, not attempted,
+  no attempt paid, no backoff; they stay due, each the head of its key, so the rows of their
+  keys keep their order. The claim reads past them (the skip window of the claim pause, ten
+  times its room) and takes the other receivers' rows. A row of a limited receiver rides no
+  key's run, and as a head it runs alone.
+- **How it ends.** Every successful send to the receiver doubles the slots it may hold - one,
+  two, four - and when that reaches `max-in-flight` the limit is gone: three successes in a
+  row on the default eight slots. A slow failure meanwhile puts it back to one, so a receiver
+  that answers one request in many never gets the slots back. The rows the limit left were
+  never attempted: they are due at once when the receiver answers again. A limited receiver
+  the pod holds no row for and has sent nothing to for 15 minutes is limited no more.
+- **Who is a receiver.** What the publisher names (`OutboxPublisher.receiver`, a default
+  method returning null = never limited). The library's HTTP publisher names the address's
+  ORIGIN - scheme, host and port - so one host is one receiver whatever the paths; its Kafka
+  publisher names none (a broker out of reach is the claim pause's). A service's own
+  CONCURRENT publisher is limited only once it names its receivers - name what answers, or
+  hangs, together:
+
+  ```java
+  public String receiver(OutboxEvent e) { return clientNameOf(e); }  // null = never limited
+  ```
+- **What tells.** `opentmf.outbox.receivers.limited` counts the receivers the pod limits now
+  (0 from the start); a WARN line names the receiver when it is limited and when it is not
+  any more.
+
+What the limit costs, and where it ends:
+
+- **The limited receiver's rows go out one at a time per pod.** They reach their attempt
+  budget, and park, far later than up to 1.12.0 - thousands of rows for a dead receiver in
+  days, where they took about half an hour - and are open and overdue meanwhile:
+  `relay-lag` and `pending` show them. Alert on `receivers.limited`, not on the parked rows.
+- **A receiver that mostly fails slowly is held too,** also when one request in a few
+  succeeds: it then moves between one slot and two. That is the limit doing its work - its
+  slow failures are what took the slots - and it is less throughput for that receiver than up
+  to 1.12.0. A receiver that mostly answers is not touched. Measured (two pods of eight
+  slots, the invariants suite's F6): a receiver failing one request in ten after 2 s was not
+  held - its rows waited 12 ms at the median, 92 ms at p99; through 45 s in which it failed
+  every request after 5 s both pods held it to one slot, and the rows of a healthy receiver
+  beside it never waited longer than 4.5 s; when it answered again, the 1,501 rows appended
+  for it up to then were all relayed 12 s later, and the limit was gone.
+- **A receiver that is slow and answers is not limited.** Only failures count: a receiver
+  that takes seconds for its 2xx holds its slots as before - raise `max-in-flight`, or give it
+  a publisher and a lane of its own.
+- **The first slow sends still take the slots once.** A pod learns from three slow failures,
+  so a backlog for a receiver that just began to hang holds the pod's slots for one send's
+  length before the limit is there; the other receivers' rows wait that once.
+- **Per pod, in memory.** Every pod learns by its own sends, and a restarted pod learns
+  again. A limited receiver holds one slot on each pod.
+- **One origin is one receiver.** Several backends behind one gateway address are one
+  receiver to the HTTP publisher: while the others answer through it, a hung one among them
+  is not limited - their successes come between its failures - and holds slots as up to
+  1.12.0. An installation that puts ALL its receivers behind one gateway address has one
+  limit for all of them: the limit then tells nothing apart, and when the gateway itself
+  fails slowly every row behind it is held to the one slot. A publisher of the service's own
+  can name each backend: `receiver` is asked for every row, so one publisher whose rows go to
+  different services names each row's own.
+- **The rows left stay due.** Every claim of that pod reads its skip window while a receiver
+  is limited, and another receiver's row behind a large backlog of the limited one is found
+  when the key walk reaches it: at most (the limited receiver's due rows) / (10 x the claim's
+  room) claims later. Measured (F6): with 2,000 rows due for a receiver failing after 11 s,
+  the rows of a healthy receiver appended beside them at 20 a second waited 88 ms at the
+  median and 9.0 s at most - the first sends, before the limit - none past the bound of 11 s;
+  after the first 20 s the slow receiver held two of the sixteen slots. With a receiver that
+  never answered (a read timeout of 6.5 s): 81 ms at the median, 4.7 s at most.
+- **The CONCURRENT lane only.** An ORDERED row is sent in `id` order by the lane's one
+  thread, as before; a receiver that hangs there holds that lane for its sends, as before.
+- `concurrent.slow-receiver.after-failures: 0` switches the limit off: the lane of 1.12.0.
 
 ### Lanes, lease and the booking hook (`OutboxPublisher`, 1.3.0)
 
@@ -1753,7 +1846,23 @@ The library is self-contained for consumer testing — no test-jar needed:
 
 ### Upgrading to 1.13.0
 
-Nothing changes in the relay until a service switches the priority classes on.
+Two things change in the relay by themselves; the priority classes change
+nothing until a service switches them on.
+
+- **A receiver that hangs or fails slowly holds one CONCURRENT slot per pod**
+  ("A receiver that hangs or fails slowly"), for the library's HTTP publisher
+  by the address's origin. A deployment whose receivers answer sees nothing of
+  it. One whose receiver fails slowly sees that receiver's rows go out one at
+  a time per pod, the other receivers' rows no longer waiting behind them, and
+  a new gauge, `opentmf.outbox.receivers.limited`, above 0. A test that waits
+  for the fourth and later rows of a slow-failing receiver to be attempted
+  waits longer: switch the limit off there
+  (`opentmf.outbox.concurrent.slow-receiver.after-failures: 0`). A service's
+  own CONCURRENT publisher is covered once it names its receiver
+  (`OutboxPublisher.receiver`).
+- **A record too large for Kafka is parked at its first attempt** ("A record
+  too large for Kafka"), where it was retried through its whole budget.
+
 Three things to do, the third only for a service that wants the classes.
 
 **First: re-paste the ops OAS fragment.** A service that publishes the ops
