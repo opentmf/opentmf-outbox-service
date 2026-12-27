@@ -150,6 +150,21 @@ class OutboxNameMetricsTests {
     assertThat(gauge(OutboxNameMetrics.RELAY_LAG, "print")).isZero();
   }
 
+  /** Its index is gone: the figures of the last reading would be stale, so none is shown. */
+  @Test
+  void unknown_clearsWhatTheLastReadingFound() {
+    when(reading.byKind(any(OffsetDateTime.class)))
+        .thenReturn(List.of(new KindRows("document", null, 4, 6, 1, clock.instant())));
+    OutboxNameMetrics names = named(false);
+    names.refresh();
+    assertThat(gauge(OutboxNameMetrics.DUE, "print")).isEqualTo(4);
+
+    names.unknown();
+
+    assertThat(gauge(OutboxNameMetrics.DUE, "print")).isNaN();
+    assertThat(gauge(OutboxNameMetrics.RELAY_LAG, "print")).isNaN();
+  }
+
   @Test
   void theLag_isNeverNegative_andGrowsBetweenRefreshes() {
     Instant since = clock.instant().plusSeconds(60);

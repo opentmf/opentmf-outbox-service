@@ -166,6 +166,69 @@ class OutboxOptInIndexesTests {
     assertThat(output).contains("CREATE INDEX as found");
   }
 
+  private static TableIndex classIndex(String name, String columns, int keys, String condition) {
+    TableIndex index = mock(TableIndex.class);
+    when(index.getName()).thenReturn("ix_outbox_priority_" + name);
+    when(index.getValid()).thenReturn(true);
+    when(index.getColumns()).thenReturn(columns);
+    when(index.getKeys()).thenReturn(keys);
+    when(index.getCondition()).thenReturn(condition);
+    return index;
+  }
+
+  /** The four as PostgreSQL 18 renders them; the last one's lane is the argument. */
+  private static List<TableIndex> classIndexes(String laneOfTheLast) {
+    String lane = "(((lane)::text = 'CONCURRENT'::text) AND ";
+    String open = "(COALESCE(parked_on, cancelled_on, relayed_on) IS NULL))";
+    return List.of(
+        classIndex(
+            "keyed",
+            "(expression), ordering_key, id, priority",
+            3,
+            lane + "(ordering_key IS NOT NULL) AND " + open),
+        classIndex(
+            "unkeyed",
+            "(expression), id, priority",
+            2,
+            lane + "(ordering_key IS NULL) AND " + open),
+        classIndex(
+            "since",
+            "(expression), (expression)",
+            2,
+            lane + "(COALESCE(cancelled_on, parked_on, relayed_on) IS NULL))"),
+        classIndex(
+            "parked",
+            "priority",
+            1,
+            "(((lane)::text = '"
+                + laneOfTheLast
+                + "'::text) AND (parked_on IS NOT NULL) AND (relayed_on IS NULL)"
+                + " AND (cancelled_on IS NULL))"));
+  }
+
+  @Test
+  void theLibrarysOwnClassIndexes_areTakenAsTheyAreRendered(CapturedOutput output) {
+    List<TableIndex> own = classIndexes("CONCURRENT");
+    when(repository.findIndexes()).thenReturn(own);
+    OutboxOptInIndexes indexes = with(Feature.PRIORITY);
+
+    indexes.look();
+
+    assertThat(indexes.stand(Feature.PRIORITY)).isTrue();
+    assertThat(count(output, "differs from the library's")).isZero();
+  }
+
+  @Test
+  void aConditionThatDiffers_isNamed_andOnlyThatIndex(CapturedOutput output) {
+    List<TableIndex> mistyped = classIndexes("ORDERED");
+    when(repository.findIndexes()).thenReturn(mistyped);
+
+    with(Feature.PRIORITY).look();
+
+    assertThat(count(output, "differs from the library's")).isEqualTo(1);
+    assertThat(output).contains("Outbox index ix_outbox_priority_parked differs");
+  }
+
   /** Not proven on every PostgreSQL that the comparison is right: it never switches them off. */
   @Test
   void theClassesRun_overAnotherShape(CapturedOutput output) {

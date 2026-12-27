@@ -1582,23 +1582,23 @@ rows lay scattered over all of it, two thirds of them ORDERED:
 
 | Open rows | In a table of | Index | Built in | By name | By name and class | The gauges by lane, beside them |
 |---|---|---|---|---|---|---|
-| 100,000 | 11,000,000 rows, 12 GB | 6.6 MB | 39 s | 54-62 ms | 47-68 ms | 27-41 ms |
-| 1,000,000 | 10,000,000 rows, 11 GB | 64 MB | 30 s | 0.48-0.55 s | 0.51-0.66 s | 0.17-0.27 s |
+| 100,000 | 11,000,000 rows, 12 GB | 6.6 MB | 32 s | 30-44 ms | 32-59 ms | 25-144 ms |
+| 1,000,000 | 10,000,000 rows, 11 GB | 64 MB | 31 s | 0.41-0.53 s | 0.52-0.61 s | 0.12-0.26 s |
 | either, without the index | | | | 12-17 s | 12-17 s | |
 
 - **Its bad case is a large backlog on a table that is not vacuumed.** The index
   alone answers only for pages a vacuum has marked; for the others PostgreSQL
   reads the rows. Right after a fifth of the open rows had been updated, with
-  autovacuum off, 100,000 open rows took 0.8 s once and 0.1 s after that, but
-  1,000,000 took 26 s, then 10 s - past the limit of 5 seconds, so the meters by
+  autovacuum off, 100,000 open rows took 0.5 s once and 0.1 s after that, but
+  1,000,000 took 24 s, then 10 s - past the limit of 5 seconds, so the meters by
   name read NaN until a vacuum had run. The count behind the gauges by lane had
-  the same trouble there: 27 s, then 17 s. Keep autovacuum on for this table.
+  the same trouble there: 27 s, then 16 s. Keep autovacuum on for this table.
 - **Every pod reads them,** at every `metrics-refresh`: with a very large backlog
   and many pods, lengthen it.
 - **Writes:** 20,000 ORDERED rows - append, lease, booking - wrote about 4 MB more
-  write-ahead log with the index, some 200 bytes a row: 94 MB instead of 90, and
-  406 instead of 402 where whole pages had to be logged anyway. No difference in
-  time could be told from the noise of the machine.
+  write-ahead log with the index, some 200 bytes a row: 406 MB instead of 402 in
+  one round, 535 instead of 531 in the other, most of it whole pages logged after
+  a checkpoint. No difference in time could be told from the noise of the machine.
 - **Not measured:** other hardware, a backlog that lies together in the table
   (it should be cheaper), and a table under full load at the same time.
 
@@ -2609,6 +2609,7 @@ Accepted survivors, each reviewed:
 | `OutboxHttpClients` | the Jetty and Reactor branches (no coverage); the clients' read timeouts; `present` → false | Neither client is on the unit-test classpath, by design; Apache's (picked here since 1.12.0) and the JDK's connect timeouts are the stalled-connect cells of `OutboxHttpClientsTests`, their read timeouts the suite's F4 on both clients |
 | `OutboxSlowReceivers` (1.13.0) | `succeeded` / `failedFast` / `widened` / `endUnlessHeardSince` returning true; `failed`'s `failures > 0` boundary | Log-only: the return value decides the WARN line and a recount of the gauge, which counts the same receivers again. `widened` also starts a limited receiver's run of slow failures over, which nothing reads before the limit ends, and its end starts the run over too |
 | `OutboxSlowReceivers` (1.13.0) | `heardSince` / `endUnlessHeardSince` `>` vs `>=`; `forgetTheSilent` `<=` vs `<` | Equivalent: the two differ only when a receiver was heard of at the very nanosecond the silence ends, or with exactly 1,000 receivers kept |
+| `OutboxOptInIndexes.priorityShapes` (1.13.0) | returns an empty map | Read once, as the enum of the features loads - before PIT puts the mutant in. `OutboxOptInIndexesTests` asserts the four names and their shapes |
 
 `NO_COVERAGE` entries (the Kafka publisher bean method, the lambda of the Kafka publisher's
 transactional send) are exercised by the Testcontainers ITs, which the posture deliberately

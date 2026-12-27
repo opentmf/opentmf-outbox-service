@@ -105,8 +105,8 @@ next one tries again.
   is read. A service without names has no index, no statement and no meter. The index holds the rows of BOTH
   lanes: ORDERED rows pay for it too. README "Waiting rows by name" has the steps, a way to build
   the index while the service runs, and the cost as measured: 100,000 open rows in a table of
-  12 GB were counted in about 60 ms, 1,000,000 in about half a second; right after a fifth of the
-  1,000,000 had been updated and not yet vacuumed it took 10 to 26 seconds, past the limit of 5,
+  12 GB were counted in about 40 ms, 1,000,000 in about half a second; right after a fifth of the
+  1,000,000 had been updated and not yet vacuumed it took 10 to 24 seconds, past the limit of 5,
   and the meters read NaN until a vacuum.
 
 - **A missing opt-in index never refuses a start.** With the priority classes or the names
