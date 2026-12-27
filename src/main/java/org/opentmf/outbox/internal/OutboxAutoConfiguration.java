@@ -85,6 +85,12 @@ public class OutboxAutoConfiguration {
     return new EntityManagerFactoryDependsOnPostProcessor(SCHEMA_CHECK);
   }
 
+  /** The library's repository never hands its native queries to a parser the application has. */
+  @Bean
+  static OutboxRepositoryQueries outboxRepositoryQueries() {
+    return new OutboxRepositoryQueries();
+  }
+
   @Bean
   public OutboxWriter outboxWriter(
       OutboxEventRepository repository,

@@ -135,13 +135,20 @@ final class OutboxPriorityClaimSql {
    * backlog of one kind never hides the other; otherwise the older goes first. The keys each class
    * walks at most - its step bound - are the statement's own: {@value #STEPS_PER_ROW} for every row
    * asked for, and never fewer than {@value #STEP_FLOOR}.
+   *
+   * <p>{@code no_key} is always null and there for its COLLATION: the walk compares and sorts keys
+   * in the byte order of the column {@code ordering_key}, whatever the database's own order, and
+   * takes it from the column. A {@code collate "C"} behind the array's subscript would say the
+   * same, and JSqlParser cannot read it; nor does its version 5.3 read a {@code limit (select
+   * ...)}, hence {@code fetch first}.
    */
   static final String CLAIM =
       """
       with recursive
-        args (now, lim, steps, skipping) as (
+        args (now, lim, steps, skipping, no_key) as (
           select cast(:now as timestamptz), cast(:limit as integer),
-            greatest(200, cast(:limit as integer) * 4), cast(:skipping as boolean)),
+            greatest(200, cast(:limit as integer) * 4), cast(:skipping as boolean),
+            (select o.ordering_key from outbox o where false)),
         in_flight as (
           select coalesce(array_agg(distinct f.ordering_key), '{}') as keys from outbox f
           where f.claimed_until > (select a.now from args a)
@@ -150,14 +157,14 @@ final class OutboxPriorityClaimSql {
         cand as (
           select cls.rank as walk, cls.reserved, c.id, c.key_pos, c.k, c.pos, c.walked
           from args a
-          cross join (values
-              (1, (cast(:afterKeys as varchar[]))[1] collate "C",
+          cross join lateral (values
+              (1, coalesce(a.no_key, (cast(:afterKeys as varchar[]))[1]),
                 (cast(:afterIds as bigint[]))[1], cast('{}' as integer[]),
                 (cast(:reserved as integer[]))[1]),
-              (2, (cast(:afterKeys as varchar[]))[2] collate "C",
+              (2, coalesce(a.no_key, (cast(:afterKeys as varchar[]))[2]),
                 (cast(:afterIds as bigint[]))[2], cast('{1}' as integer[]),
                 (cast(:reserved as integer[]))[2]),
-              (3, (cast(:afterKeys as varchar[]))[3] collate "C",
+              (3, coalesce(a.no_key, (cast(:afterKeys as varchar[]))[3]),
                 (cast(:afterIds as bigint[]))[3], cast('{1,2}' as integer[]),
                 (cast(:reserved as integer[]))[3])
             ) cls (rank, after, after_id, urgent, reserved)
@@ -253,7 +260,7 @@ final class OutboxPriorityClaimSql {
             select s.id, s.key_pos, s.k,
               row_number() over (
                 order by case when a.skipping then s.turn else s.age end, s.key_pos) as pos,
-              cast(null as varchar) collate "C" as walked
+              a.no_key as walked
             from (
               select w.id, w.key_pos, w.k,
                 row_number() over (order by w.key_pos) as turn,
@@ -261,10 +268,10 @@ final class OutboxPriorityClaimSql {
                   as age
               from heads w
               union all
-              select u.id, cast(null as integer), cast(null as varchar) collate "C", u.turn, u.id
+              select u.id, cast(null as integer), a.no_key, u.turn, u.id
               from unkeyed u) s
             union all
-            select cast(null as bigint), cast(null as integer), cast(null as varchar) collate "C",
+            select cast(null as bigint), cast(null as integer), a.no_key,
               cast(null as bigint),
               case when (select count(*) from heads) < a.lim
                   and not exists (select 1 from walk w where w.k is null)
@@ -274,7 +281,7 @@ final class OutboxPriorityClaimSql {
           select c.id, c.walk, c.pos, c.key_pos, c.k from cand c
           where c.id is not null
           order by case when c.pos <= c.reserved then 0 else 1 end, c.walk, c.pos
-          limit (select a.lim from args a)),
+          fetch first (select a.lim from args a) rows only),
         locked as (
           select e.*, p.walk as claim_walk, p.pos as claim_pos, p.key_pos as claim_key_pos
           from picked p

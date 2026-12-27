@@ -1651,6 +1651,17 @@ A build waits for the transactions open when it starts; a long one makes it
 long, and stops nothing else. The changelog included at a later start finds the
 valid indexes and is marked ran.
 
+### Beside JSqlParser (1.13.0)
+
+Spring Data JPA parses every native query of every repository with JSqlParser as
+soon as an application has that parser on its class path, whoever brought it, and
+refuses to start with a query the parser cannot read. The library's own
+repository is kept out of this: it never uses the parser. Nothing has to be set,
+and the application's repositories keep the behaviour they have. A context that
+creates the library's repository without its auto-configuration, a test slice for
+example, still parses the queries; all of them are written so that JSqlParser 5.3
+and 5.4 read them.
+
 ### Named HTTP clients (`OutboxClientProfileResolver`)
 
 The library deliberately does NOT depend on any HTTP-client stack beyond
