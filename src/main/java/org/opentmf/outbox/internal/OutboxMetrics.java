@@ -139,10 +139,10 @@ class OutboxMetrics implements SmartLifecycle {
   private volatile boolean byClass;
 
   /** Whether the indexes of the features switched on stand; null = they do (no feature, a test). */
-  private volatile OutboxOptInIndexes indexes;
+  private final AtomicReference<OutboxOptInIndexes> indexes = new AtomicReference<>();
 
   /** The meters by name, read after the gauges above; null without names. */
-  private volatile OutboxNameMetrics byName;
+  private final AtomicReference<OutboxNameMetrics> byName = new AtomicReference<>();
 
   private final MeterRegistry registry;
   private final OutboxEventRepository repository;
@@ -253,12 +253,12 @@ class OutboxMetrics implements SmartLifecycle {
 
   /** Has every refresh look at the indexes first, and read only what they serve (1.13.0). */
   void lookAt(OutboxOptInIndexes optInIndexes) {
-    this.indexes = optInIndexes;
+    indexes.set(optInIndexes);
   }
 
   /** Has every refresh read the figures by name too, after its own ({@code names}, 1.13.0). */
   void byName(OutboxNameMetrics names) {
-    this.byName = names;
+    byName.set(names);
   }
 
   private Counter relayedOfClass(OutboxPriority priority) {
@@ -379,12 +379,12 @@ class OutboxMetrics implements SmartLifecycle {
    * whatever became of them, and fail alone.
    */
   void refresh() {
-    OutboxOptInIndexes optIns = indexes;
+    OutboxOptInIndexes optIns = indexes.get();
     if (optIns != null) {
       optIns.look();
     }
     refreshLanesAndClasses();
-    OutboxNameMetrics names = byName;
+    OutboxNameMetrics names = byName.get();
     if (names == null) {
       return;
     }
@@ -396,7 +396,7 @@ class OutboxMetrics implements SmartLifecycle {
   }
 
   private boolean stand(Feature feature) {
-    OutboxOptInIndexes optIns = indexes;
+    OutboxOptInIndexes optIns = indexes.get();
     return optIns == null || optIns.stand(feature);
   }
 

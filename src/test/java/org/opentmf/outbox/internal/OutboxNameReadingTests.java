@@ -1,7 +1,6 @@
 package org.opentmf.outbox.internal;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -46,7 +45,7 @@ class OutboxNameReadingTests {
   @Test
   void theKindsOfEveryName_areAskedForOnce_andEachRowIsKept() {
     List<KindCounts> answer = List.of(counted("document", null), counted(null, null));
-    when(repository.countOpenByKind(eq(KINDS), eq(NOW))).thenReturn(answer);
+    when(repository.countOpenByKind(KINDS, NOW)).thenReturn(answer);
 
     assertThat(reading.byKind(NOW))
         .containsExactly(
@@ -57,7 +56,7 @@ class OutboxNameReadingTests {
   @Test
   void aRowByClass_carriesItsClass() {
     List<KindCounts> answer = List.of(counted("document", "LOW"), counted(null, "NORMAL"));
-    when(repository.countOpenByKindAndClass(eq(KINDS), eq(NOW))).thenReturn(answer);
+    when(repository.countOpenByKindAndClass(KINDS, NOW)).thenReturn(answer);
 
     assertThat(reading.byKindAndClass(NOW))
         .containsExactly(
