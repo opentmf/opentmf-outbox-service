@@ -9,15 +9,18 @@ import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.timeout;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.LongStream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.opentmf.outbox.OutboxProperties;
@@ -137,6 +140,82 @@ class OutboxRelayTests {
     assertThat(calls.get()).isEqualTo(1);
     gate.countDown();
     lane.close();
+  }
+
+  /** A relay, not started, whose claims leave the rows {@code lefts} names, claim after claim. */
+  private static OutboxRelay relayLeaving(OutboxRelayWorker worker, List<List<Long>> lefts) {
+    AtomicInteger calls = new AtomicInteger();
+    when(worker.relayBatch(anyBoolean()))
+        .thenAnswer(
+            inv -> {
+              int call = Math.min(calls.getAndIncrement(), lefts.size() - 1);
+              return new Batch(0, 0, false, false, lefts.get(call));
+            });
+    return new OutboxRelay(
+        worker,
+        new OutboxProperties(),
+        lane(),
+        orderedLane(),
+        OutboxSendHeartbeatFixture.idle(),
+        OutboxClock.system());
+  }
+
+  private static List<Long> ids(long from, long to) {
+    return LongStream.range(from, to).boxed().toList();
+  }
+
+  /** The claims have been round once a claim leaves no row this sweep has not read before. */
+  @Test
+  void aSweep_readsOnPastTheRowsLeft_untilItHasBeenRound() {
+    OutboxRelayWorker worker = mock(OutboxRelayWorker.class);
+
+    relayLeaving(worker, List.of(ids(0, 10), ids(10, 20), ids(15, 25), ids(0, 10))).sweep();
+
+    verify(worker, times(4)).relayBatch(anyBoolean());
+  }
+
+  @Test
+  void aSweep_readsNoMoreRowsLeftThanItsBound() {
+    OutboxRelayWorker worker = mock(OutboxRelayWorker.class);
+    int window = 100;
+    List<List<Long>> lefts = new ArrayList<>();
+    for (long claim = 0; claim < 100; claim++) {
+      lefts.add(ids(claim * window, (claim + 1) * window));
+    }
+
+    relayLeaving(worker, lefts).sweep();
+
+    verify(worker, times(OutboxRelay.SWEEP_LEFT_ROWS / window)).relayBatch(anyBoolean());
+  }
+
+  /** A window as large as the bound: the sweep's one claim, as before. */
+  @Test
+  void aSweepWhoseFirstClaimReadsItsBound_claimsOnce() {
+    OutboxRelayWorker worker = mock(OutboxRelayWorker.class);
+
+    relayLeaving(worker, List.of(ids(0, OutboxRelay.SWEEP_LEFT_ROWS), ids(5_000, 5_001))).sweep();
+
+    verify(worker, times(1)).relayBatch(anyBoolean());
+  }
+
+  /** A busy pod is nudged by every send: a nudged pass reads one window of the rows left. */
+  @Test
+  void aNudgedPass_neverReadsOnPastTheRowsLeft() {
+    OutboxRelayWorker worker = mock(OutboxRelayWorker.class);
+
+    relayLeaving(worker, List.of(ids(0, 10), ids(10, 20))).relayPass();
+
+    verify(worker, times(1)).relayBatch(anyBoolean());
+  }
+
+  /** No receiver limited, no transport paused: nothing is left, and a sweep is one claim. */
+  @Test
+  void aSweepOfAPodThatLeavesNothing_claimsOnce() {
+    OutboxRelayWorker worker = mock(OutboxRelayWorker.class);
+
+    relayLeaving(worker, List.of(List.of())).sweep();
+
+    verify(worker, times(1)).relayBatch(anyBoolean());
   }
 
   @Test

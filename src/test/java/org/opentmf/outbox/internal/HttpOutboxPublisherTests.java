@@ -246,6 +246,20 @@ class HttpOutboxPublisherTests {
     assertThat(HttpOutboxPublisher.origin("http://h/@x")).isEqualTo("http://h");
   }
 
+  /** One host is one receiver, whether an address names its scheme's default port or not. */
+  @Test
+  void anOrigin_leavesItsSchemesDefaultPortOut() {
+    assertThat(HttpOutboxPublisher.origin("https://hub.example:443/cb"))
+        .isEqualTo("https://hub.example");
+    assertThat(HttpOutboxPublisher.origin("HTTP://hub.example:80")).isEqualTo("http://hub.example");
+    assertThat(HttpOutboxPublisher.origin("http://[::1]:80/x")).isEqualTo("http://[::1]");
+    // the other scheme's default, and a port that only ends like one
+    assertThat(HttpOutboxPublisher.origin("http://h:443")).isEqualTo("http://h:443");
+    assertThat(HttpOutboxPublisher.origin("https://h:80")).isEqualTo("https://h:80");
+    assertThat(HttpOutboxPublisher.origin("https://h:8443")).isEqualTo("https://h:8443");
+    assertThat(HttpOutboxPublisher.origin("http://h:8080")).isEqualTo("http://h:8080");
+  }
+
   @Test
   void anAddressWithoutAnAuthority_hasNoOrigin() {
     assertThat(HttpOutboxPublisher.origin("http:///path")).isNull();

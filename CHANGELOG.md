@@ -20,11 +20,11 @@ next one tries again.
   **Off by default:** with `opentmf.outbox.priority.enabled=false` a class is stored and not read,
   and the relay runs the claim statements of 1.12.0, their text unchanged - except while a
   receiver is limited (below, on by default) or a transport paused: the claims then read past the
-  rows they leave with statements of their own. With it `true` the CONCURRENT lane's claim serves `HIGH` first, then `NORMAL`, then `LOW`,
-  and keeps `priority.reserved-share.normal` percent (default 20) of the claimed rows for `NORMAL`
-  and `priority.reserved-share.low` percent (default 10) for `LOW` while they have rows due - over
-  consecutive claims, so a claim with room for one row gives `LOW` every tenth row. No class
-  starves under a standing flood of a more urgent one.
+  rows they leave with statements of their own. With it `true` the CONCURRENT lane's claim serves
+  `HIGH` first, then `NORMAL`, then `LOW`, and keeps `priority.reserved-share.normal` percent
+  (default 20) of the claimed rows for `NORMAL` and `priority.reserved-share.low` percent (default
+  10) for `LOW` while they have rows due - over consecutive claims, so a claim with room for one row
+  gives `LOW` every tenth row. No class starves under a standing flood of a more urgent one.
   **The rows of one ordering key keep their order whatever their classes:** a key is served in the
   turn of its most urgent due row, and what leaves is the key's first due row - an urgent row
   brings the earlier rows of its key along and never passes them. The key locks, the re-check
@@ -60,20 +60,23 @@ next one tries again.
   that receiver's rows hold ONE slot of the pod; its other rows are left by the claim - not
   leased, not attempted, no attempt paid, due as before, their keys' order kept - and the other
   receivers keep the slots. However large that backlog, with ordering keys or without, the claims
-  read past it, window by window. Every successful send doubles the slots it may hold, and with all
-  of them the limit is gone; the rows left are due at once. A receiver is what the publisher
-  names by the new default method `OutboxPublisher.receiver` (null = never limited): the
-  library's HTTP publisher names the address's origin, its Kafka publisher none; a publisher of
-  the service's own is covered once it names its receivers. The new gauge
-  `opentmf.outbox.receivers.limited` counts the receivers a pod limits (0 from the start), and
-  a WARN line names each. `after-failures: 0` switches it off.
+  read past it, window by window, and the sweep of a quiet pod reads on, 500 rows at most. Every
+  send that succeeds, or that fails at once and so holds no slot, doubles the slots it may hold, and
+  with all of them the limit is gone; the rows left are due at once. A send that never returns stops
+  counting against its receiver at its send bound. A receiver is what the publisher names by the new
+  default method `OutboxPublisher.receiver` (null = never limited): the library's HTTP publisher
+  names the address's origin (the scheme's default port left out, so `https://h` and `https://h:443`
+  are one), its Kafka publisher none; a publisher of the service's own is covered once it names its
+  receivers. The new gauge `opentmf.outbox.receivers.limited` counts the receivers a pod limits (0
+  from the start), and a WARN line names each. `after-failures: 0` switches it off.
   **Limits, all in README "A receiver that hangs or fails slowly":** the limited receiver's
   rows go out one at a time per pod and park far later than before; a receiver that mostly
   fails slowly is held too, also when it answers now and then; the first slow sends still take
-  the slots once, for one send's length; per pod and in memory; one origin is one receiver, so
-  a hung backend behind a gateway that otherwise answers is not limited, and an installation
-  with all its receivers behind one gateway address has one limit for all of them; the
-  CONCURRENT lane only.
+  the slots once, for one send's length; a send that does not hear its interrupt keeps its thread
+  and one slot until the pod restarts, so give the client a read timeout; per pod and in memory;
+  one origin is one receiver, so a hung backend behind a gateway that otherwise answers is not
+  limited, and an installation with all its receivers behind one gateway address has one limit for
+  all of them; the CONCURRENT lane only.
   **Measured** (the invariants suite's F6, the two cases that were red and switched off since
   they were written): 2,000 rows due for a receiver failing after 11 s - the rows of a healthy
   receiver beside them waited 107 ms at the median and 6.4 s at most, none past the bound of

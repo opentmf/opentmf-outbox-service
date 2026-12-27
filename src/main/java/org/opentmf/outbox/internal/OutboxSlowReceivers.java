@@ -16,8 +16,10 @@ import lombok.extern.slf4j.Slf4j;
  * failure. A receiver whose sends failed slowly {@code after-failures} times in a row, with no
  * successful send between them, is LIMITED: its rows may hold ONE slot of this pod, queued or
  * sending - the one slot is its probe. Each successful send doubles what it may hold; once that
- * reaches the lane's slots the limit is gone. A slow failure meanwhile puts it back to one. A fast
- * failure changes nothing: a receiver that refuses at once holds no slot, and is never limited.
+ * reaches the lane's slots the limit is gone. A slow failure meanwhile puts it back to one. A
+ * receiver that refuses at once holds no slot: it is never limited, and while it is limited a fast
+ * failure doubles what it may hold as a success does - else each of its attempts, one at a time,
+ * would cost a claim with a whole skip window.
  * A limited receiver this pod holds no row for and has sent nothing to for {@link #SILENT} is
  * limited no more: with no row left for it, no success could ever end its limit.
  *
@@ -70,6 +72,23 @@ final class OutboxSlowReceivers {
     /** A success: the run starts over, a limit doubles its slots; true when the limit ended. */
     synchronized boolean succeeded(long now, int slots) {
       slowFailuresInARow = 0;
+      return widened(now, slots);
+    }
+
+    /**
+     * A failure that was not slow: it doubles a limit's slots too, and when that ends the limit the
+     * run of slow failures starts over; not limited, nothing changes. True when the limit ended.
+     */
+    synchronized boolean failedFast(long now, int slots) {
+      boolean ended = widened(now, slots);
+      if (ended) {
+        slowFailuresInARow = 0;
+      }
+      return ended;
+    }
+
+    /** Heard of; a limit doubles its slots, and is gone with all of them: then true. */
+    private boolean widened(long now, int slots) {
       heardAt = now;
       if (allowed == 0) {
         return false;
@@ -92,11 +111,6 @@ final class OutboxSlowReceivers {
       }
       allowed = 1;
       return slowFailuresInARow;
-    }
-
-    /** A failure that was not slow: heard of, and nothing else changes. */
-    synchronized void failedFast(long now) {
-      heardAt = now;
     }
 
     synchronized boolean heardSince(long instant) {
@@ -207,8 +221,8 @@ final class OutboxSlowReceivers {
 
   /**
    * A send to the receiver failed after holding its slot for {@code heldNanos}: a slow one counts
-   * towards the limit, and puts a limited receiver back to one slot; a faster one says only that
-   * the receiver was heard of.
+   * towards the limit, and puts a limited receiver back to one slot; a faster one held no slot
+   * worth a limit, and doubles a limited receiver's.
    */
   void failed(String receiver, long heldNanos, RuntimeException cause) {
     if (!enabled() || receiver == null) {
@@ -217,8 +231,13 @@ final class OutboxSlowReceivers {
     long now = nanos.getAsLong();
     if (heldNanos <= slowerThanNanos) {
       State known = states.get(receiver);
-      if (known != null) {
-        known.failedFast(now);
+      if (known != null && known.failedFast(now, slots)) {
+        recount();
+        log.warn(
+            "Outbox receiver {} is no longer limited on this pod - its sends fail at once now, and"
+                + " hold no slot (last: {})",
+            receiver,
+            cause.getClass().getName());
       }
       return;
     }

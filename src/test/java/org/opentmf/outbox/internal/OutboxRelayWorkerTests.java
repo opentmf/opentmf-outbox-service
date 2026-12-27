@@ -54,6 +54,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -3505,6 +3506,35 @@ class OutboxRelayWorkerTests {
   }
 
   /**
+   * What a claim read and left due it names, for the sweep to read on - and nothing on a pod that
+   * leaves nothing, whatever else it did not take: there a sweep never claims twice for it.
+   */
+  @ParameterizedTest(name = "classes={0}")
+  @ValueSource(booleans = {false, true})
+  void aClaimNamesTheRowsItLeft_andNoneWhileNothingIsLimitedOrPaused(boolean classes) {
+    if (classes) {
+      theClassesOn();
+    }
+    theSlowReceiverLimit(2);
+    hFails(true);
+    to(1L, "h/1");
+    to(2L, "h/2");
+    to(3L, "h/3");
+    OutboxRelayWorker.Batch healthy = worker.relayBatch(false); // its room is two: row 3 stays
+    idle(lane, 2);
+    assertThat(healthy.left()).isEmpty();
+    assertThat(receiversLimited()).isEqualTo(1d);
+    to(4L, "h/4");
+    to(5L, "h/5");
+
+    OutboxRelayWorker.Batch leaving = worker.relayBatch(false);
+    idle(lane, 2);
+
+    assertThat(leaving.concurrent()).isEqualTo(1);
+    assertThat(leaving.left()).containsExactly(4L, 5L);
+  }
+
+  /**
    * While the limited receiver's one row holds its slot no other row of it is taken, whatever
    * the room; once the slot is free, the next one is - one, not two.
    */
@@ -3586,6 +3616,31 @@ class OutboxRelayWorkerTests {
     }
   }
 
+  /**
+   * A limited receiver that refuses at once from now on holds no slot any more: its limit ends, and
+   * its rows are claimed as many at a time as before - not one a claim, each with a skip window.
+   */
+  @Test
+  void aLimitedReceiverThatThenRefusesAtOnce_isLimitedNoMore() {
+    theSlowReceiverLimit(2);
+    hFails(true);
+    to(1L, "h/1");
+    to(2L, "h/2");
+    relay();
+    assertThat(receiversLimited()).isEqualTo(1d);
+
+    List<Long> sent = hFails(false);
+    to(3L, "h/3");
+    to(4L, "h/4");
+    to(5L, "h/5");
+    assertThat(relay()).isEqualTo(1); // the probe: refused at once, two slots again - all of them
+
+    assertThat(receiversLimited()).isZero();
+    assertThat(relay()).isEqualTo(2);
+    assertThat(sent).containsExactlyInAnyOrder(3L, 4L, 5L);
+    verify(repository).claimKeyedPastSkipped(any(), any(), anyInt()); // the probe's claim alone
+  }
+
   /** A receiver that refuses at once holds no slot for long: it is never limited. */
   @Test
   void aReceiverThatRefusesAtOnce_isNeverLimited() {
@@ -3659,6 +3714,213 @@ class OutboxRelayWorkerTests {
     assertThat(second.concurrent()).isEqualTo(2);
     assertThat(receiversLimited()).isZero();
     assertThat(table.values()).allMatch(row -> row.getAttempts() == 1);
+  }
+
+  /**
+   * Sends to h: rows {@code hung} never return, whatever interrupts them, until {@code letGo} -
+   * then they fail, slowly as they were; the others fail slowly until {@code healthy}, and succeed
+   * from then on.
+   */
+  private void hHangsFor(
+      Set<Long> hung, CountDownLatch started, CountDownLatch letGo, AtomicBoolean healthy) {
+    doAnswer(
+            inv -> {
+              long id = inv.<OutboxEvent>getArgument(0).getId();
+              if (hung.contains(id)) {
+                started.countDown();
+                awaitWhateverInterrupts(letGo);
+                throw LATE;
+              }
+              if (!healthy.get()) {
+                hold(40);
+                throw LATE;
+              }
+              return null;
+            })
+        .when(publisher)
+        .deliver(any());
+  }
+
+  /** A blocking call that does not hear an interrupt. */
+  private static void awaitWhateverInterrupts(CountDownLatch latch) {
+    while (latch.getCount() > 0) {
+      try {
+        latch.await();
+      } catch (InterruptedException ex) {
+        // not heard: the call goes on
+      }
+    }
+  }
+
+  /** The heartbeat's renewals on the fake table, each marking its send as under way. */
+  private void renewalsMarkTheirSends() {
+    when(repository.renewSending(any(), any(), any(), any()))
+        .thenAnswer(
+            inv -> {
+              List<Long> ids = idsOf(inv.getArgument(0));
+              List<String> renewed = keysOf(inv.getArgument(2));
+              for (int i = 0; i < ids.size(); i++) {
+                OutboxEvent row = table.get(ids.get(i));
+                row.setClaimedUntil(OffsetDateTime.parse(renewed.get(i)));
+                row.setNextAttemptOn(row.getClaimedUntil());
+                row.setSendingSince(OffsetDateTime.now(ZoneOffset.UTC));
+              }
+              return ids;
+            });
+  }
+
+  /**
+   * A send to a limited receiver that never returns, not even interrupted at its bound, holds the
+   * receiver's one slot no longer: its row's lapse is booked as a failed attempt, and the
+   * receiver's next row goes out - its success ends the limit. The slot itself stays lost to the
+   * pod, as ever.
+   */
+  @Test
+  void aSendOfALimitedReceiverThatNeverReturns_doesNotStopTheReceiver() throws Exception {
+    Duration bound = Duration.ofMillis(400);
+    OutboxSendHeartbeat heartbeat =
+        new OutboxSendHeartbeat(repository, tx, OutboxClock.system(), bound);
+    OutboxRelayWorker bounded = workerOn(lane, orderedLane, heartbeat);
+    renewalsMarkTheirSends();
+    theSlowReceiverLimit(2);
+    doReturn(bound).when(publisher).lease(any());
+    CountDownLatch started = new CountDownLatch(1);
+    CountDownLatch letGo = new CountDownLatch(1);
+    AtomicBoolean healthy = new AtomicBoolean();
+    hHangsFor(Set.of(3L), started, letGo, healthy);
+    heartbeat.start();
+    try {
+      to(1L, "h/1");
+      to(2L, "h/2");
+      bounded.relayBatch(false);
+      idle(lane, 2);
+      OutboxEvent hung = to(3L, "h/3");
+      bounded.relayBatch(false);
+      assertThat(started.await(5, TimeUnit.SECONDS)).isTrue();
+      healthy.set(true); // the receiver answers again; row 3's send does not return
+      OutboxEvent next = to(4L, "h/4");
+      assertThat(bounded.relayBatch(false).concurrent()).isZero(); // inside its bound: it holds
+
+      await()
+          .atMost(Duration.ofSeconds(5))
+          .pollInterval(Duration.ofMillis(50))
+          .untilAsserted(
+              () -> {
+                bounded.relayBatch(false);
+                assertThat(hung.getLastError()).contains("OutboxLeaseLapsedException");
+                assertThat(next.getRelayedOn()).isNotNull();
+              });
+      assertThat(hung.getAttempts()).isEqualTo(1);
+      assertThat(lane.available()).isEqualTo(1); // the thread that never returned keeps its slot
+    } finally {
+      letGo.countDown();
+      idle(lane, 2);
+      heartbeat.stop();
+    }
+  }
+
+  /**
+   * The send given up on returns after all, while a newer lease of the same row is being sent: what
+   * it held was let go at its bound, and the newer one goes on holding the receiver's one slot.
+   */
+  @Test
+  void theLateReturnOfAGivenUpSend_leavesTheRowsNewerLeaseItsSlot() throws Exception {
+    Duration bound = Duration.ofMillis(400);
+    OutboxSendHeartbeat heartbeat =
+        new OutboxSendHeartbeat(repository, tx, OutboxClock.system(), bound);
+    OutboxConcurrentLane three =
+        fast(new OutboxConcurrentLane(3, 3, false, Duration.ofSeconds(5)));
+    OutboxRelayWorker bounded = workerOn(three, orderedLane, heartbeat);
+    renewalsMarkTheirSends();
+    theSlowReceiverLimit(2);
+    doReturn(bound).when(publisher).lease(any());
+    CountDownLatch started = new CountDownLatch(1);
+    CountDownLatch letGo = new CountDownLatch(1);
+    hHangsFor(Set.of(3L), started, letGo, new AtomicBoolean());
+    CountDownLatch letTheNewerGo = new CountDownLatch(1);
+    heartbeat.start();
+    try {
+      to(1L, "h/1");
+      to(2L, "h/2");
+      bounded.relayBatch(false);
+      idle(three, 3);
+      OutboxEvent row = to(3L, "h/3");
+      bounded.relayBatch(false);
+      assertThat(started.await(5, TimeUnit.SECONDS)).isTrue();
+      await()
+          .atMost(Duration.ofSeconds(5))
+          .pollInterval(Duration.ofMillis(50))
+          .untilAsserted(
+              () -> {
+                bounded.relayBatch(false);
+                assertThat(row.getAttempts()).isEqualTo(1); // its lapse, booked
+              });
+      idle(three, 2);
+
+      doReturn(Duration.ofMinutes(1)).when(publisher).lease(any());
+      CountDownLatch startedAgain = new CountDownLatch(1);
+      hHangsFor(Set.of(3L), startedAgain, letTheNewerGo, new AtomicBoolean());
+      row.setNextAttemptOn(OffsetDateTime.now(ZoneOffset.UTC).minusSeconds(1)); // due again
+      assertThat(bounded.relayBatch(false).concurrent()).isEqualTo(1);
+      assertThat(startedAgain.await(5, TimeUnit.SECONDS)).isTrue();
+      letGo.countDown(); // the first send returns, its booking finds the lease gone
+      idle(three, 2);
+      OutboxEvent other = to(4L, "h/4");
+
+      assertThat(bounded.relayBatch(false).concurrent()).isZero();
+      assertThat(untouched(other)).isTrue();
+    } finally {
+      letGo.countDown();
+      letTheNewerGo.countDown();
+      idle(three, 3);
+      heartbeat.stop();
+      three.close();
+    }
+  }
+
+  /** The same with a key's run claimed before the limit: the rows behind the hung one let go too */
+  @Test
+  void aRunWhoseSendNeverReturns_doesNotStopItsLimitedReceiver() throws Exception {
+    Duration bound = Duration.ofMillis(400);
+    OutboxSendHeartbeat heartbeat =
+        new OutboxSendHeartbeat(repository, tx, OutboxClock.system(), bound);
+    runs();
+    OutboxRelayWorker bounded = workerOn(wide, orderedLane, heartbeat);
+    renewalsMarkTheirSends();
+    theSlowReceiverLimit(2);
+    doReturn(bound).when(publisher).lease(any());
+    CountDownLatch started = new CountDownLatch(1);
+    CountDownLatch letGo = new CountDownLatch(1);
+    AtomicBoolean healthy = new AtomicBoolean();
+    hHangsFor(Set.of(10L), started, letGo, healthy);
+    heartbeat.start();
+    try {
+      for (long id = 10; id <= 12; id++) {
+        concurrent(id, "k").setDestination("h/" + id);
+      }
+      assertThat(bounded.relayBatch(false).concurrent()).isEqualTo(3); // one run of three
+      assertThat(started.await(5, TimeUnit.SECONDS)).isTrue();
+      to(1L, "h/1");
+      to(2L, "h/2");
+      bounded.relayBatch(false);
+      idle(wide, 1);
+      healthy.set(true);
+      OutboxEvent next = to(4L, "h/4");
+      assertThat(bounded.relayBatch(false).concurrent()).isZero(); // limited, and the run holds
+
+      await()
+          .atMost(Duration.ofSeconds(5))
+          .pollInterval(Duration.ofMillis(50))
+          .untilAsserted(
+              () -> {
+                bounded.relayBatch(false);
+                assertThat(next.getRelayedOn()).isNotNull();
+              });
+    } finally {
+      letGo.countDown();
+      idle(wide, 2);
+      heartbeat.stop();
+    }
   }
 
   /**

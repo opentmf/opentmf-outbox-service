@@ -281,6 +281,42 @@ class OutboxSkippedRowsIT {
     claimsUntilSent(urgent, CLAIMS);
   }
 
+  /**
+   * A quiet pod: no append and no send nudges the relay, so only the sweep claims. One sweep reads
+   * on past the backlog left, not one window of it: the row behind it is sent after a few sweeps,
+   * where one window a sweep took fifty.
+   */
+  @ParameterizedTest(name = "keyed={0}, classes={1}")
+  @CsvSource({"false, false", "true, false", "false, true", "true, true"})
+  void onAQuietPod_aSweepReadsOnPastTheBacklogLeft(boolean keyed, boolean classes) {
+    properties.getPriority().setEnabled(classes);
+    leave("slow:");
+    holdTheSlowReceiversSlot();
+    rows("slow:", BACKLOG, keyed, null);
+    List<Long> behind = rows("well:z", 1, keyed, null);
+    OutboxRelay relay =
+        new OutboxRelay(
+            worker,
+            properties,
+            lane,
+            orderedLane,
+            OutboxSendHeartbeatFixture.idle(),
+            OutboxClock.system());
+
+    int sweeps = 0;
+    while (!SENT.containsAll(behind) && sweeps < 10) {
+      relay.sweep();
+      await()
+          .pollInterval(Duration.ofMillis(1))
+          .atMost(Duration.ofSeconds(10))
+          .until(() -> lane.available() == free && lane.queued() == 0);
+      sweeps++;
+    }
+
+    assertThat(SENT).as("sent after %d sweeps", sweeps).containsAll(behind);
+    System.out.printf("SKIPPED-ROWS: sent after %d sweeps%n", sweeps);
+  }
+
   /** The same, the backlog left in the class of the rows behind it. */
   @ParameterizedTest(name = "keyed={0}")
   @ValueSource(booleans = {false, true})

@@ -111,7 +111,7 @@ class OutboxSlowReceiversTests {
     assertThat(log.list.get(0).getThrowableProxy()).isNull();
   }
 
-  /** A receiver that now refuses at once was heard of: it is not silent, its limit stands. */
+  /** A receiver that refused at once was heard of: it is not silent. */
   @Test
   void aFastFailureOfALimitedReceiver_isHeardOf() {
     failSlowly(receivers, "h", 3);
@@ -121,10 +121,10 @@ class OutboxSlowReceiversTests {
 
     receivers.endTheSilent(name -> false);
 
-    assertThat(receivers.allowed("h")).isEqualTo(1);
+    assertThat(receivers.allowed("h")).isEqualTo(2);
   }
 
-  /** A fast failure is neither a slow one nor a success: the run of slow failures stands. */
+  /** Not limited: a fast failure is neither slow nor a success, the run of slow ones stands. */
   @Test
   void aFastFailureBetweenSlowOnes_changesNothing() {
     failSlowly(receivers, "h", 2);
@@ -194,14 +194,34 @@ class OutboxSlowReceiversTests {
     assertThat(receivers.allowed("h")).isEqualTo(1);
   }
 
+  /** The limit keeps slots from sends that hold them: one that fails at once holds none. */
   @Test
-  void aFastFailureWhileLimited_leavesTheSlotsAsTheyAre() {
+  void aFastFailureWhileLimited_doublesTheSlots_andWithAllOfThemTheLimitIsGone() {
     failSlowly(receivers, "h", 3);
-    receivers.succeeded("h");
 
     receivers.failed("h", FAST, LATE);
-
     assertThat(receivers.allowed("h")).isEqualTo(2);
+    receivers.failed("h", FAST, LATE);
+    assertThat(receivers.allowed("h")).isEqualTo(4);
+    receivers.failed("h", FAST, LATE);
+
+    assertThat(receivers.allowed("h")).isEqualTo(OutboxSlowReceivers.ALL);
+    assertThat(gauge()).isZero();
+    failSlowly(receivers, "h", 2); // the run of slow failures started over
+    assertThat(receivers.anyLimited()).isFalse();
+    failSlowly(receivers, "h", 1);
+    assertThat(receivers.allowed("h")).isEqualTo(1);
+  }
+
+  @Test
+  void aSlowFailureAfterFastOnes_putsALimitedReceiverBackToOneSlot() {
+    failSlowly(receivers, "h", 3);
+    receivers.failed("h", FAST, LATE);
+    receivers.failed("h", FAST, LATE);
+
+    failSlowly(receivers, "h", 1);
+
+    assertThat(receivers.allowed("h")).isEqualTo(1);
   }
 
   @Test

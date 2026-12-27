@@ -105,8 +105,8 @@ class HttpOutboxPublisher implements OutboxPublisher {
   }
 
   /**
-   * {@code scheme://host[:port]} of an address, lower case, without its user info - or {@code
-   * null} when it has no authority.
+   * {@code scheme://host[:port]} of an address, lower case, without its user info and without its
+   * scheme's default port - or {@code null} when it has no authority.
    */
   static String origin(String address) {
     int scheme = address.indexOf("://");
@@ -125,8 +125,12 @@ class HttpOutboxPublisher implements OutboxPublisher {
     if (from == to) {
       return null;
     }
-    return (address.substring(0, scheme + 3) + address.substring(from, to))
-        .toLowerCase(Locale.ROOT);
+    String origin =
+        (address.substring(0, scheme + 3) + address.substring(from, to)).toLowerCase(Locale.ROOT);
+    String defaultPort = origin.startsWith("https://") ? ":443" : ":80";
+    return origin.endsWith(defaultPort)
+        ? origin.substring(0, origin.length() - defaultPort.length())
+        : origin;
   }
 
   @Override

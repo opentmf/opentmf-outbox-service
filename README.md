@@ -436,7 +436,9 @@ sequenceDiagram
   five reads before the key locks (the keys, the head-key read, the keys' wrap,
   the rows without a key and their wrap; one with the priority classes on), and
   it locks and loads, payloads included, up to 20 times its room of rows, 1,000
-  at most (twice the room when that is more), however few it takes. With large
+  at most (twice the room when that is more), however few it takes; it tries the
+  advisory lock of every key among them, up to 500 in its one transaction, 1,000
+  with the priority classes on. With large
   payloads that is the memory to count on. A paused claim of 1.12.0 read 10
   times its room, without a bound.
   - The ORDERED claim reads its batch from its own index in `id` order.
@@ -759,7 +761,7 @@ opentmf:
 | `claim-pause.after-failures` | `int` | `5` | Failed sends over one transport in a row (the publisher says the transport was out of reach), with no success between them, after which this pod leaves that transport's rows to the other pods (1.11.0; see "A pod whose transport is down"). `0` switches the pause off. |
 | `claim-pause.max` | `Duration` | `1m` | While paused, the pod takes one probe row: the first `backoff-base` after the pause, each next one twice as long after the one before, never longer apart than this. A paused transport's row due for longer than this is taken anyway - no pod is sending it. Positive (validated at boot). |
 | `concurrent.slow-receiver.after-failures` | `int` | `3` | Sends to one receiver in a row that failed slowly, with no successful send between them, after which that receiver's rows hold ONE CONCURRENT slot of this pod (1.13.0; see "A receiver that hangs or fails slowly"). `0` switches the limit off: the lane of 1.12.0. |
-| `concurrent.slow-receiver.slower-than` | `Duration` | `1s` | How long a failed send held its slot to count as slow. A faster failure never brings a limit about, and never ends one. |
+| `concurrent.slow-receiver.slower-than` | `Duration` | `1s` | How long a failed send held its slot to count as slow. A faster failure never brings a limit about; while a receiver is limited it doubles its slots, as a success does. |
 | `priority.enabled` | `boolean` | `false` | Whether the CONCURRENT lane's claim reads the rows' priority classes (1.13.0; see "Priority classes"). `false` = the claim of 1.12.0, a class stored and ignored. `true` needs the indexes of `db/changelog/opentmf-outbox-priority.sql`: the start is refused without them. The ORDERED lane never reads a class. |
 | `priority.reserved-share.normal` | `int` | `20` | Percent of the claimed rows kept for `NORMAL` while it has rows due, over consecutive claims. 1-99 (validated at boot). |
 | `priority.reserved-share.low` | `int` | `10` | The same for `LOW`. 1-99, and the two together below 100: the rest is `HIGH`'s (validated at boot). |
@@ -1133,10 +1135,7 @@ Since 1.13.0 a pod limits such a receiver:
   `concurrent.slow-receiver.after-failures` (3) slow failures to one receiver in a row, with
   no successful send to it between them, the receiver is limited on that pod. A fast failure
   counts nothing towards the limit: a receiver that refuses at once is never limited by it,
-  and a receiver that answers is never limited. But it does not END a limit either: a receiver
-  that IS limited and then refuses at once stays limited until a send to it succeeds - it was
-  heard of, so the 15 minutes below begin again - and its rows go out one at a time per pod,
-  each failing fast.
+  and a receiver that answers is never limited.
 - **What.** A limited receiver's rows hold ONE slot of the pod, queued or sending - that one
   send is also its probe. Its other rows are left by the claim: not leased, not attempted,
   no attempt paid, no backoff; they stay due, each the head of its key, so the rows of their
@@ -1149,13 +1148,16 @@ Since 1.13.0 a pod limits such a receiver:
   key's run, and as a head it runs alone.
 - **How it ends.** Every successful send to the receiver doubles the slots it may hold - one,
   two, four - and when that reaches `max-in-flight` the limit is gone: three successes in a
-  row on the default eight slots. A slow failure meanwhile puts it back to one, so a receiver
+  row on the default eight slots. A fast failure doubles them too: a receiver that refuses at
+  once holds no slot, and its rows are claimed as many at a time as those of any receiver that
+  refuses. A slow failure meanwhile puts it back to one, so a receiver
   that answers one request in many never gets the slots back. The rows the limit left were
   never attempted: they are due at once when the receiver answers again. A limited receiver
   the pod holds no row for and has sent nothing to for 15 minutes is limited no more.
 - **Who is a receiver.** What the publisher names (`OutboxPublisher.receiver`, a default
   method returning null = never limited). The library's HTTP publisher names the address's
-  ORIGIN - scheme, host and port - so one host is one receiver whatever the paths; its Kafka
+  ORIGIN - scheme, host and port, the scheme's default port left out - so one host is one
+  receiver whatever the paths; its Kafka
   publisher names none (a broker out of reach is the claim pause's). A service's own
   CONCURRENT publisher is limited only once it names its receivers - name what answers, or
   hangs, together:
@@ -1188,6 +1190,14 @@ What the limit costs, and where it ends:
 - **The first slow sends still take the slots once.** A pod learns from three slow failures,
   so a backlog for a receiver that just began to hang holds the pod's slots for one send's
   length before the limit is there; the other receivers' rows wait that once.
+- **A send that never returns costs its slot, not its receiver.** At its send bound (the lease
+  or the send timeout, the larger: 2 minutes on the defaults) the heartbeat presumes a send
+  hung and interrupts it; from then on it no longer counts against a limited receiver, the
+  receiver's next row goes out as its probe, and the hung row's lapse is booked as a failed
+  attempt. A blocking call that does not hear the interrupt still keeps its thread, and with it
+  one slot of the lane, until the pod restarts: a limited receiver that keeps hanging that way
+  costs a pod about one more slot per send bound, where it could take all of them within one
+  bound up to 1.12.0. The remedy is a read timeout on the client.
 - **Per pod, in memory.** Every pod learns by its own sends, and a restarted pod learns
   again. A limited receiver holds one slot on each pod.
 - **One origin is one receiver.** Several backends behind one gateway address are one
@@ -1212,6 +1222,16 @@ What the limit costs, and where it ends:
   1,000 rows a claim is for the memory: the rows are loaded with their payloads. Its price: in
   a room of 100, the default `batch-size`, a backlog of one kind is read past at 500 rows a
   claim, not at 1,000.
+  A busy pod claims after every send; a quiet one, which nothing nudges, claims at its sweep, every
+  `sweep-interval` (5 s). So while rows are left, the sweep claims again and reads on past them,
+  500 rows a sweep at most, unless its first claim alone reads more. A pod that leaves nothing -
+  no receiver limited, no transport paused - claims as before. Measured on a busy machine with
+  10,000 keys of a limited receiver due and claims of 7 rows: another receiver's row behind them
+  went out after 21 sweeps, under two minutes, against 119, ten minutes, with one claim a sweep.
+  Such a sweep read 490 rows instead of 70; it took 0.2 s instead of 0.09 s with payloads of 200
+  bytes, and 0.26 to 0.36 s instead of 0.05 s with payloads of 64 KB, for which it allocated 65
+  MiB instead of 9. In a room of 100 the first claim reads 500 rows by itself (1,000 with the
+  classes on), and the sweep adds none.
   Measured (F6, on a machine busy with other work): with 2,000 rows due for a receiver
   failing after 11 s, the rows of a healthy receiver appended beside them at 20 a second
   waited 107 ms at the median and 6.4 s at most - the first sends, before the limit - none

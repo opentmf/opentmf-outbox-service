@@ -2,7 +2,9 @@ package org.opentmf.outbox.internal;
 
 import jakarta.annotation.PreDestroy;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
@@ -62,6 +64,12 @@ class OutboxRelay implements SmartLifecycle {
    * Integer.MIN_VALUE}) - the library cannot name the web server's class, which is optional.
    */
   static final int PHASE = DEFAULT_PHASE - 4096;
+
+  /**
+   * The rows one sweep reads at most to get past those this pod leaves due (1.13.0), its first
+   * claim apart: each is locked and loaded with its payload.
+   */
+  static final int SWEEP_LEFT_ROWS = 500;
 
   private static final String RELAY_THREAD = "opentmf-outbox-relay";
 
@@ -172,17 +180,29 @@ class OutboxRelay implements SmartLifecycle {
   /** The sweep: a pass that claims the ORDERED lane whatever the nudges said. */
   void sweep() {
     orderedDue.set(true);
-    relayPass();
+    relayPass(true);
+  }
+
+  /** A nudged pass. */
+  void relayPass() {
+    relayPass(false);
   }
 
   /**
    * One drain: claims the ORDERED lane when its rows may be due and it is idle, and the CONCURRENT
-   * lane until its claim comes back short or its queue is full.
+   * lane until its claim comes back short or its queue is full. While this pod leaves rows due (a
+   * receiver limited, a transport paused) a claim that comes back short may have read rows left
+   * alone: the SWEEP's pass then claims again, on from there, until a claim leaves no row this pass
+   * has not read before - the claims have been round - or {@link #SWEEP_LEFT_ROWS} are read. So on
+   * a quiet pod, where nothing nudges the relay, a row behind a large backlog that is left does not
+   * wait a sweep for every window of it. A nudged pass never does: a busy pod is nudged by every
+   * send.
    */
   @SuppressWarnings("java:S1181") // an Error is a failed attempt; nothing leaves the thread (F-4)
-  void relayPass() {
+  private void relayPass(boolean sweep) {
     passQueued.set(false); // from here on a nudge queues the NEXT pass
     try {
+      Set<Long> readPast = new HashSet<>();
       boolean again;
       do {
         // only the relay thread starts a batch: the lane seen idle here is still idle at the claim
@@ -191,12 +211,18 @@ class OutboxRelay implements SmartLifecycle {
         if (batch.orderedFull()) {
           orderedDue.set(true); // more ORDERED rows may be due - claimed once this batch is sent
         }
-        again = batch.concurrentFull() && lane.room() > 0;
+        boolean readOn = sweep && readsOn(readPast, batch.left());
+        again = (batch.concurrentFull() || readOn) && lane.room() > 0;
       } while (again);
     } catch (Throwable ex) { // anything: a periodic task that throws is never run again
       orderedDue.set(true); // the failed claim may have been the ORDERED one
       log.error("Outbox relay pass failed; the sweep will retry", ex);
     }
+  }
+
+  /** Whether a sweep reads on: the claim left rows new to it, and one more fits its bound. */
+  private static boolean readsOn(Set<Long> readPast, List<Long> left) {
+    return readPast.addAll(left) && readPast.size() + left.size() <= SWEEP_LEFT_ROWS;
   }
 
   @Override

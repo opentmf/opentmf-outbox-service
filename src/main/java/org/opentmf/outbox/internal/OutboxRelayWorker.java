@@ -185,7 +185,9 @@ class OutboxRelayWorker {
   /**
    * The CONCURRENT rows of a named receiver this pod holds, queued or sending (1.13.0): what a
    * limited receiver's slots are counted from. A row enters when its claim hands it to the lane
-   * and leaves when its worker is done with it, or when it is given back unsent.
+   * and leaves when its worker is done with it, when it is given back unsent, or when a send of
+   * its run is presumed hung at its bound: a thread that never returns holds nothing of its
+   * receiver's for good.
    */
   private final Set<Leased> heldHere = ConcurrentHashMap.newKeySet();
 
@@ -254,6 +256,9 @@ class OutboxRelayWorker {
 
     long claimCommittedAt;
 
+    /** What the heartbeat runs once, on its own thread, when it presumes this row's send hung. */
+    Runnable givenUp = NOTHING;
+
     boolean sending;
     boolean interrupted;
     Instant sendStartedAt;
@@ -310,21 +315,30 @@ class OutboxRelayWorker {
   /**
    * One lane's claim: the rows leased, and whether the query came back full (more may wait). The
    * CONCURRENT claim's rows also come as RUNS (1.12.0): a key's head with the rows of its key it
-   * leased behind it, sent in order on one slot; a row without a run is a run of one.
+   * leased behind it, sent in order on one slot; a row without a run is a run of one. {@code left}
+   * are the rows a CONCURRENT claim went through and left due, by id (1.13.0).
    */
-  private record Claimed(List<Leased> rows, boolean full, List<List<Leased>> runs) {
+  private record Claimed(
+      List<Leased> rows, boolean full, List<List<Leased>> runs, List<Long> left) {
     static final Claimed NONE = new Claimed(List.of(), false);
 
     Claimed(List<Leased> rows, boolean full) {
-      this(rows, full, rows.stream().map(List::of).toList());
+      this(rows, full, rows.stream().map(List::of).toList(), List.of());
     }
   }
 
   /**
    * One batch's outcome: the rows each lane claimed, and whether each lane's claim came back full
-   * - more rows may be due, and the relay claims again at once.
+   * - more rows may be due, and the relay claims again at once. {@code left}: the rows the
+   * CONCURRENT claim read and left due (1.13.0, a receiver limited or a transport paused here), by
+   * id - none on a pod that leaves nothing.
    */
-  record Batch(int ordered, int concurrent, boolean orderedFull, boolean concurrentFull) {
+  record Batch(
+      int ordered, int concurrent, boolean orderedFull, boolean concurrentFull, List<Long> left) {
+
+    Batch(int ordered, int concurrent, boolean orderedFull, boolean concurrentFull) {
+      this(ordered, concurrent, orderedFull, concurrentFull, List.of());
+    }
 
     /** The rows claimed over both lanes. */
     int claimed() {
@@ -356,6 +370,7 @@ class OutboxRelayWorker {
       run.forEach(row -> queuedHere.put(row.event.getId(), row));
       queuedRuns.put(headId, run);
       run.stream().filter(row -> row.receiver != null).forEach(heldHere::add);
+      run.forEach(row -> row.givenUp = () -> run.forEach(heldHere::remove));
       Runnable send = run.size() == 1 ? () -> relayConcurrent(head) : () -> relayHeldRun(run);
       if (!lane.submit(headId, run.size(), send)) {
         queuedRuns.remove(headId);
@@ -375,7 +390,11 @@ class OutboxRelayWorker {
           orderedRows.size());
     }
     return new Batch(
-        orderedRows.size(), concurrent.rows().size(), ordered.full(), concurrent.full());
+        orderedRows.size(),
+        concurrent.rows().size(),
+        ordered.full(),
+        concurrent.full(),
+        concurrent.left());
   }
 
   // ---------------------------------------------------------------- claim
@@ -458,7 +477,7 @@ class OutboxRelayWorker {
     if (lastKey != null) {
       keyCursor = lastKey;
     }
-    return new Claimed(all, rows.size() >= room, runs);
+    return new Claimed(all, rows.size() >= room, runs, List.of());
   }
 
   /**
@@ -499,8 +518,8 @@ class OutboxRelayWorker {
    * turns, a turn ending with a row taken ({@link OutboxTwoKinds}), and leases at most the room.
    * Each cursor moves past the rows gone through, taken or left, and the rows after them keep their
    * turn: a backlog that is left, with keys or without, hides another row for as many claims as it
-   * holds windows, never for good. Full only when it filled the room, so a pass of rows left never
-   * makes the relay claim again at once.
+   * holds windows, never for good. Full only when it filled the room, so rows left alone never
+   * make a nudged pass claim again at once; the sweep's reads on past them ({@link OutboxRelay}).
    */
   private Claimed claimConcurrentPastSkipped(OffsetDateTime now, int room) {
     int window = skipWindow(room, SKIP_ROWS_MAX / 2);
@@ -540,7 +559,24 @@ class OutboxRelayWorker {
     } else if (kinds.lastUnkeyed() != null) {
       idCursor = kinds.lastUnkeyed().getId();
     }
-    return new Claimed(all, leased.size() >= room, runs);
+    Set<Long> unseen =
+        Stream.concat(kinds.left(false).stream(), kinds.left(true).stream())
+            .map(OutboxEvent::getId)
+            .collect(Collectors.toSet());
+    return new Claimed(
+        all,
+        leased.size() >= room,
+        runs,
+        leftDue(Stream.concat(keyed.stream(), unkeyed.stream()), unseen, all));
+  }
+
+  /** Of the rows a claim read, those it went through and did not lease, by id. */
+  private static List<Long> leftDue(
+      Stream<OutboxEvent> read, Set<Long> unseen, List<Leased> leased) {
+    Set<Long> taken = leased.stream().map(row -> row.event.getId()).collect(Collectors.toSet());
+    return read.map(OutboxEvent::getId)
+        .filter(id -> !unseen.contains(id) && !taken.contains(id))
+        .toList();
   }
 
   /**
@@ -615,7 +651,9 @@ class OutboxRelayWorker {
         leased.stream().map(row -> row.event.getId()).collect(Collectors.toSet()),
         reached);
     boolean full = skipping ? leased.size() >= room : picks.size() >= limit;
-    return new Claimed(all, full || turns.sweeping(), runs);
+    List<Long> left =
+        skipping ? leftDue(picks.stream().map(Pick::row), unseen, all) : List.of();
+    return new Claimed(all, full || turns.sweeping(), runs, left);
   }
 
   /** Runs the claim by class: the rows it picked and locked, and in {@code reached} how far. */
