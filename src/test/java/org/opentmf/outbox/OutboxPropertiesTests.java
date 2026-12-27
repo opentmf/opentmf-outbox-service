@@ -1,14 +1,22 @@
 package org.opentmf.outbox;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.entry;
 
 import jakarta.validation.ConstraintViolation;
 import jakarta.validation.Validation;
 import jakarta.validation.Validator;
 import java.time.Duration;
+import java.util.Arrays;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.boot.context.properties.bind.Binder;
+import org.springframework.boot.context.properties.source.MapConfigurationPropertySource;
 
 /** The cross-field rules: the ORDERED lease and the Kafka lease must outlast a Kafka send. */
 class OutboxPropertiesTests {
@@ -251,5 +259,88 @@ class OutboxPropertiesTests {
     assertThat(VALIDATOR.validate(properties))
         .extracting(violation -> violation.getPropertyPath().toString())
         .containsExactly("concurrent.slowReceiver.slowerThan");
+  }
+
+  private static OutboxProperties named(Map<String, List<String>> names) {
+    OutboxProperties properties = new OutboxProperties();
+    properties.setNames(names);
+    return properties;
+  }
+
+  @Test
+  void withoutNames_nothingIsRefused() {
+    assertThat(new OutboxProperties().getNames()).isEmpty();
+    assertThat(VALIDATOR.validate(new OutboxProperties())).isEmpty();
+  }
+
+  @Test
+  void names_bindWithTheirKinds_exactlyAsWritten() {
+    OutboxProperties bound =
+        new Binder(
+                new MapConfigurationPropertySource(
+                    Map.of(
+                        "opentmf.outbox.names.orders[0]", "productOrder",
+                        "opentmf.outbox.names.orders[1]", "Service_Order.v1",
+                        "opentmf.outbox.names.to-print[0]", "document")))
+            .bind("opentmf.outbox", OutboxProperties.class)
+            .get();
+
+    assertThat(bound.getNames())
+        .containsOnly(
+            entry("orders", List.of("productOrder", "Service_Order.v1")),
+            entry("to-print", List.of("document")));
+    assertThat(VALIDATOR.validate(bound)).isEmpty();
+  }
+
+  @Test
+  void twentyNames_areAccepted_oneMoreIsRefused() {
+    Map<String, List<String>> names = new LinkedHashMap<>();
+    for (int i = 1; i <= OutboxProperties.MAX_NAMES; i++) {
+      names.put("name-" + i, List.of("kind-" + i));
+    }
+    assertThat(VALIDATOR.validate(named(names))).isEmpty();
+
+    names.put("name-21", List.of("kind-21"));
+    assertThat(named(names).getNamesProblem()).isEqualTo("21 names, 20 at most");
+    assertThat(VALIDATOR.validate(named(names))).hasSize(1);
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"Orders", "-orders", "1st", "a b", "orders_x", "other", ""})
+  void aNameThatIsNotAPlainTagValue_orIsTheRests_isRefused(String name) {
+    assertThat(named(Map.of(name, List.of("order"))).getNamesProblem())
+        .startsWith("name '" + name + "'");
+  }
+
+  @Test
+  void aNameOfFortyCharacters_isAccepted_aLongerOneRefused() {
+    assertThat(named(Map.of("a".repeat(40), List.of("order"))).getNamesProblem()).isNull();
+    assertThat(named(Map.of("a".repeat(41), List.of("order"))).getNamesProblem()).isNotNull();
+  }
+
+  @Test
+  void aNameWithoutAKind_orWithOneNoRowCanHave_isRefused() {
+    Map<String, List<String>> noList = new LinkedHashMap<>();
+    noList.put("orders", null);
+    assertThat(named(noList).getNamesProblem()).isEqualTo("name 'orders' lists no kind");
+    assertThat(named(Map.of("orders", List.of())).getNamesProblem())
+        .isEqualTo("name 'orders' lists no kind");
+    assertThat(named(Map.of("orders", List.of(" "))).getNamesProblem())
+        .isEqualTo("name 'orders' lists a blank kind");
+    assertThat(named(Map.of("orders", Arrays.asList("order", null))).getNamesProblem())
+        .isEqualTo("name 'orders' lists a blank kind");
+    assertThat(named(Map.of("orders", List.of("k".repeat(64)))).getNamesProblem()).isNull();
+    assertThat(named(Map.of("orders", List.of("k".repeat(65)))).getNamesProblem())
+        .startsWith("name 'orders' lists a kind longer than 64 characters");
+  }
+
+  @Test
+  void aKindListedTwice_isRefused_becauseARowCountsUnderOneName() {
+    Map<String, List<String>> names = new LinkedHashMap<>();
+    names.put("orders", List.of("order"));
+    names.put("print", List.of("document", "order"));
+
+    assertThat(named(names).getNamesProblem())
+        .isEqualTo("kind 'order' is listed twice: a row counts under one name");
   }
 }

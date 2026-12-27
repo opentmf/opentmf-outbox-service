@@ -78,6 +78,10 @@
     <!-- The release the invariants suite runs a pod of beside this build's (the invariants
          profile copies its jar): the latest one released. -->
     <previous-release.version>1.12.0</previous-release.version>
+    <!-- The SQL parsers an application may have beside the library (copied, never a dependency):
+         the version Spring Data JPA builds against, and the older one still met transitively. -->
+    <jsqlparser.version>5.4</jsqlparser.version>
+    <jsqlparser-older.version>5.3</jsqlparser-older.version>
 
     <!-- Non-BOM-managed pins live here so versions:display-property-updates sees them. -->
     <archunit.version>1.5.1</archunit.version>
@@ -384,6 +388,37 @@
           <goals>deploy</goals>
         </configuration>
       </plugin>
+      <!-- The two parsers of OutboxNativeQueriesTests and OutboxBesideJSqlParserIT, copied beside
+           the build: a parser on the test class path would hide what an application without one
+           meets. -->
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-dependency-plugin</artifactId>
+        <executions>
+          <execution>
+            <id>jsqlparser-jars</id>
+            <phase>generate-test-resources</phase>
+            <goals>
+              <goal>copy</goal>
+            </goals>
+            <configuration>
+              <artifactItems>
+                <artifactItem>
+                  <groupId>com.github.jsqlparser</groupId>
+                  <artifactId>jsqlparser</artifactId>
+                  <version>${jsqlparser.version}</version>
+                </artifactItem>
+                <artifactItem>
+                  <groupId>com.github.jsqlparser</groupId>
+                  <artifactId>jsqlparser</artifactId>
+                  <version>${jsqlparser-older.version}</version>
+                </artifactItem>
+              </artifactItems>
+              <outputDirectory>${project.build.directory}/jsqlparser</outputDirectory>
+            </configuration>
+          </execution>
+        </executions>
+      </plugin>
       <!-- *IT classes (Testcontainers round-trips) run under failsafe at verify - twice
            over the lane: the default execution on the build JDK (17, platform threads), and
            virtual-threads-it forked on a JDK 21+ TOOLCHAIN for the *VirtualIT classes (the
@@ -403,6 +438,7 @@
             <configuration>
               <excludes>
                 <exclude>**/*VirtualIT.java</exclude>
+                <exclude>**/*BesideJSqlParserIT.java</exclude>
                 <!-- the invariants and load suites: the invariants profile below -->
                 <exclude>org/opentmf/outboxinvariants/**</exclude>
                 <exclude>**/OutboxRelayThroughputIT.java</exclude>
@@ -425,6 +461,48 @@
                 <version>[21,)</version>
               </jdkToolchain>
               <summaryFile>${project.build.directory}/failsafe-reports/failsafe-summary-virtual.xml</summaryFile>
+            </configuration>
+          </execution>
+          <!-- An application with JSqlParser on its class path: Spring Data then parses every
+               native query of a repository. Only these two executions have the parser. -->
+          <execution>
+            <id>jsqlparser-it</id>
+            <goals>
+              <goal>integration-test</goal>
+              <goal>verify</goal>
+            </goals>
+            <configuration>
+              <includes>
+                <include>**/*BesideJSqlParserIT.java</include>
+              </includes>
+              <additionalClasspathElements>
+                <additionalClasspathElement>${project.build.directory}/jsqlparser/jsqlparser-${jsqlparser.version}.jar</additionalClasspathElement>
+              </additionalClasspathElements>
+              <systemPropertyVariables>
+                <it.jsqlparser.version>${jsqlparser.version}</it.jsqlparser.version>
+                <it.locale>en-US</it.locale>
+              </systemPropertyVariables>
+              <summaryFile>${project.build.directory}/failsafe-reports/failsafe-summary-jsqlparser.xml</summaryFile>
+            </configuration>
+          </execution>
+          <execution>
+            <id>jsqlparser-older-it</id>
+            <goals>
+              <goal>integration-test</goal>
+              <goal>verify</goal>
+            </goals>
+            <configuration>
+              <includes>
+                <include>**/*BesideJSqlParserIT.java</include>
+              </includes>
+              <additionalClasspathElements>
+                <additionalClasspathElement>${project.build.directory}/jsqlparser/jsqlparser-${jsqlparser-older.version}.jar</additionalClasspathElement>
+              </additionalClasspathElements>
+              <systemPropertyVariables>
+                <it.jsqlparser.version>${jsqlparser-older.version}</it.jsqlparser.version>
+                <it.locale>tr-TR</it.locale>
+              </systemPropertyVariables>
+              <summaryFile>${project.build.directory}/failsafe-reports/failsafe-summary-jsqlparser-older.xml</summaryFile>
             </configuration>
           </execution>
         </executions>

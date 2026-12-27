@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<databaseChangeLog
+    xmlns="http://www.liquibase.org/xml/ns/dbchangelog"
+    xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+    xsi:schemaLocation="http://www.liquibase.org/xml/ns/dbchangelog
+      http://www.liquibase.org/xml/ns/dbchangelog/dbchangelog-latest.xsd">
+  <!-- What a consumer that names its waiting rows and uses the priority classes does: the
+       library's DDL, then the two opt-in changelogs, in either order - never copied. -->
+  <include file="db/changelog/opentmf-outbox.sql"/>
+  <include file="db/changelog/opentmf-outbox-names.sql"/>
+  <include file="db/changelog/opentmf-outbox-priority.sql"/>
+</databaseChangeLog>

@@ -24,6 +24,7 @@ import org.opentmf.outbox.internal.OutboxEventRepository.ClassCounts;
 import org.opentmf.outbox.internal.OutboxEventRepository.ClassSince;
 import org.opentmf.outbox.internal.OutboxEventRepository.LaneCounts;
 import org.opentmf.outbox.internal.OutboxEventRepository.LaneSince;
+import org.opentmf.outbox.internal.OutboxOptInIndexes.Feature;
 import org.springframework.context.SmartLifecycle;
 import org.springframework.context.event.EventListener;
 
@@ -137,6 +138,12 @@ class OutboxMetrics implements SmartLifecycle {
   /** Whether the classes are switched on: their meters exist, and a refresh reads them too. */
   private volatile boolean byClass;
 
+  /** Whether the indexes of the features switched on stand; null = they do (no feature, a test). */
+  private final AtomicReference<OutboxOptInIndexes> indexes = new AtomicReference<>();
+
+  /** The meters by name, read after the gauges above; null without names. */
+  private final AtomicReference<OutboxNameMetrics> byName = new AtomicReference<>();
+
   private final MeterRegistry registry;
   private final OutboxEventRepository repository;
   private final Duration refreshEvery;
@@ -242,6 +249,16 @@ class OutboxMetrics implements SmartLifecycle {
       relayedOfClass(priority);
       waitOfClass(priority);
     }
+  }
+
+  /** Has every refresh look at the indexes first, and read only what they serve (1.13.0). */
+  void lookAt(OutboxOptInIndexes optInIndexes) {
+    indexes.set(optInIndexes);
+  }
+
+  /** Has every refresh read the figures by name too, after its own ({@code names}, 1.13.0). */
+  void byName(OutboxNameMetrics names) {
+    byName.set(names);
   }
 
   private Counter relayedOfClass(OutboxPriority priority) {
@@ -358,9 +375,32 @@ class OutboxMetrics implements SmartLifecycle {
    * both lanes in one statement and each with a 5 s
    * query timeout, so a database that does not answer becomes a FAILED refresh rather than a
    * stuck one. A failure leaves NaN (no value) until the next refresh succeeds, never reaches a
-   * scrape, and lets {@code metrics-age} keep growing.
+   * scrape, and lets {@code metrics-age} keep growing. The figures by name are read after these,
+   * whatever became of them, and fail alone.
    */
   void refresh() {
+    OutboxOptInIndexes optIns = indexes.get();
+    if (optIns != null) {
+      optIns.look();
+    }
+    refreshLanesAndClasses();
+    OutboxNameMetrics names = byName.get();
+    if (names == null) {
+      return;
+    }
+    if (stand(Feature.NAMES)) {
+      names.refresh();
+    } else {
+      names.unknown();
+    }
+  }
+
+  private boolean stand(Feature feature) {
+    OutboxOptInIndexes optIns = indexes.get();
+    return optIns == null || optIns.stand(feature);
+  }
+
+  private void refreshLanesAndClasses() {
     try {
       LaneCounts parked = repository.countParked();
       LaneCounts openNotParked = repository.countOpenNotParked();
@@ -379,7 +419,7 @@ class OutboxMetrics implements SmartLifecycle {
                   parked.getConcurrent(),
                   inFlight.getConcurrent(),
                   openSince.getConcurrent())));
-      classes.set(byClass ? readClasses() : null);
+      classes.set(byClass && stand(Feature.PRIORITY) ? readClasses() : null);
       lastRefreshed.set(Instant.now());
     } catch (RuntimeException ex) {
       snapshot.set(Snapshot.NONE);

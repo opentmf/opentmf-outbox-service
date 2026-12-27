@@ -39,6 +39,15 @@ class PreviousReleaseStatementsIT {
           "org.opentmf.outbox.internal.OutboxPruneSql",
           "org.opentmf.outbox.internal.OutboxUnparkSql");
 
+  /**
+   * What this release adds: the claims and gauges by priority class; the claims of a pod that
+   * leaves rows; and, asked for only while its feature is switched on ({@code
+   * OutboxOptInIndexesTests}, {@code OutboxNameMetricsTests}), the count by name and the look at
+   * the indexes.
+   */
+  private static final String ADDED =
+      "ByPriority|ByClass|PastSkipped|^countOpenByKind(AndClass)?\\(|^findIndexes\\(";
+
   private static final String REPOSITORY = "org.opentmf.outbox.internal.OutboxEventRepository";
 
   /** The released jar first for the library's own classes; everything else is this build's. */
@@ -135,10 +144,9 @@ class PreviousReleaseStatementsIT {
           .as("every query the previous release ran, unchanged")
           .containsAllEntriesOf(before);
       assertThat(queries(now).keySet())
-          .as("what this release adds reads the classes, or runs only while the pod leaves rows")
+          .as("what this release adds runs with an opt-in, or only while the pod leaves rows")
           .filteredOn(method -> !before.containsKey(method))
-          .allSatisfy(
-              method -> assertThat(method).containsPattern("ByPriority|ByClass|PastSkipped"));
+          .allSatisfy(method -> assertThat(method).containsPattern(ADDED));
     }
   }
 }

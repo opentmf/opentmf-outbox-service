@@ -709,6 +709,8 @@ opentmf:
       reserved-share:
         normal: 20           # percent of the claimed rows kept for NORMAL while it has rows due
         low: 10              # percent kept for LOW
+    names: {}                # count the waiting rows by names of your own (1.13.0), e.g.
+                             #   orders: [productOrder, serviceOrder]   - a name: its kinds
     maintenance:             # the bounded bulk operations: prune, unpark by filter
       batch-size: 5000       # rows per batch - each its own short transaction
       time-budget: 10s       # one call stops after this and says more remain
@@ -762,9 +764,10 @@ opentmf:
 | `claim-pause.max` | `Duration` | `1m` | While paused, the pod takes one probe row: the first `backoff-base` after the pause, each next one twice as long after the one before, never longer apart than this. A paused transport's row due for longer than this is taken anyway - no pod is sending it. Positive (validated at boot). |
 | `concurrent.slow-receiver.after-failures` | `int` | `3` | Sends to one receiver in a row that failed slowly, with no successful send between them, after which that receiver's rows hold ONE CONCURRENT slot of this pod (1.13.0; see "A receiver that hangs or fails slowly"). `0` switches the limit off: the lane of 1.12.0. |
 | `concurrent.slow-receiver.slower-than` | `Duration` | `1s` | How long a failed send held its slot to count as slow. A faster failure never brings a limit about; while a receiver is limited it doubles its slots, as a success does. |
-| `priority.enabled` | `boolean` | `false` | Whether the CONCURRENT lane's claim reads the rows' priority classes (1.13.0; see "Priority classes"). `false` = the claim of 1.12.0, a class stored and ignored. `true` needs the indexes of `db/changelog/opentmf-outbox-priority.sql`: the start is refused without them. The ORDERED lane never reads a class. |
+| `priority.enabled` | `boolean` | `false` | Whether the CONCURRENT lane's claim reads the rows' priority classes (1.13.0; see "Priority classes"). `false` = the claim of 1.12.0, a class stored and ignored. `true` needs the indexes of `db/changelog/opentmf-outbox-priority.sql`: while one is missing or invalid the relay claims as with `false`. The ORDERED lane never reads a class. |
 | `priority.reserved-share.normal` | `int` | `20` | Percent of the claimed rows kept for `NORMAL` while it has rows due, over consecutive claims. 1-99 (validated at boot). |
 | `priority.reserved-share.low` | `int` | `10` | The same for `LOW`. 1-99, and the two together below 100: the rest is `HIGH`'s (validated at boot). |
+| `names.<name>` | list of `String` | none | The `aggregateType`s whose waiting rows are counted under `<name>` (1.13.0; see "Waiting rows by name"). At most 20 names. Needs the index of `db/changelog/opentmf-outbox-names.sql`: without it the meters read NaN. None = no meter, no query, no index. |
 | `maintenance.batch-size` | `int`    | `5000`  | Rows per batch of a bulk operation (prune, unpark by filter); each batch is its own transaction, no entity loaded. |
 | `maintenance.time-budget` | `Duration` | `10s` | One bulk call runs batches until none are left or this is spent - it is not one batch per call; the answer says `moreToPrune` / `moreToUnpark` and the caller calls again. Set it below any statement or call limit on the prune's path. |
 | `ops-endpoints`  | `boolean`  | `true`  | `false` removes the library's `/ops` controller entirely. A `@ConditionalOnProperty` key read at boot, not a bound field. |
@@ -806,6 +809,9 @@ each gauge by class, each over a class index.
   by four more statements over the class indexes; a failed one fails the refresh as a
   whole. With the switch off none of these meters exists and none of these statements
   runs.
+- **By name (1.13.0), only with `opentmf.outbox.names` set:** the waiting rows under names
+  the service gives to groups of `aggregateType`s - "Waiting rows by name". They are read
+  after the gauges above, in the same schedule, and fail alone.
 - **Measured** with 1,000,000 relayed rows: idle, each query 0.1–0.9 ms. With 100,000
   rows pending, the pending count reads its index in about 7 ms (it grows with the
   OPEN rows only); the other three stay under 1 ms. Those were the 1.3.0 figures; the
@@ -830,6 +836,12 @@ each gauge by class, each over a class index.
 | `opentmf.outbox.priority.relay-lag` | gauge by `priority` | Seconds the class's oldest pending CONCURRENT row that is NOT parked has been deliverable (1.13.0, classes on) - **the starvation signal**: it grows while a class is not served. Unlike `relay-lag` by lane it leaves parked rows out, so a parked row never reads as a class that waits |
 | `opentmf.outbox.priority.relayed` | counter by `priority` | CONCURRENT rows of the class relayed (1.13.0, classes on) - the shares as they were served: `rate()` of one class over the sum |
 | `opentmf.outbox.priority.wait` | timer by `priority` | From the instant a CONCURRENT row became deliverable (its hold's end, if later) to the start of the send that relayed it, for rows relayed at their FIRST attempt (1.13.0, classes on) - what the class bought; a row that was sent before is left out, its wait is its backoff's |
+| `opentmf.outbox.indexes.missing` | gauge by `feature` | Indexes a feature that is switched on, `priority` or `names`, waits for - missing or invalid; for `names` also of another shape (1.13.0): 0 when the feature runs, above 0 while it waits - worth an alert; NaN before the first look has succeeded. Absent for a feature that is off |
+| `opentmf.outbox.name.due` | gauge by `name` | Rows of the name's kinds, both lanes, that are deliverable now and not parked - a row being sent included until it is booked (1.13.0, names given) |
+| `opentmf.outbox.name.held` | gauge by `name` | Rows not deliverable yet and not parked: their hold (`releaseAt`) or their backoff has not passed (1.13.0, names given) |
+| `opentmf.outbox.name.parked` | gauge by `name` | Rows parked (1.13.0, names given) |
+| `opentmf.outbox.name.relay-lag` | gauge by `name` | Seconds the name's oldest DUE row has been deliverable, counted from its append or the end of its hold; 0 without one (1.13.0, names given). Unlike `relay-lag` by lane it leaves parked rows and rows backing off out |
+| `opentmf.outbox.name.priority.due`, `.held`, `.parked`, `.relay-lag` | gauges by `name` and `priority` | The same four for the CONCURRENT rows of each class (1.13.0, names given and classes on) |
 | `opentmf.outbox.relayed`   | counter | Successful relays, tagged by `destination`         |
 | `opentmf.outbox.dropped`   | counter | Rows given up by a publisher's DROP policy, tagged by `destination` (never counted as relayed) |
 | `opentmf.outbox.attempts`  | summary | Delivery attempts a relayed row took               |
@@ -887,7 +899,10 @@ one nullable column). 004–006, 008 and 010 build their indexes `CONCURRENTLY`.
 
 A second changelog, `db/changelog/opentmf-outbox-priority.sql`, is OPT-IN: the
 four indexes of the priority classes, for a service that switches them on (see
-"Priority classes"). It is included after the one above and never by it.
+"Priority classes"). It is included after the one above and never by it. A
+third, `db/changelog/opentmf-outbox-names.sql`, is OPT-IN too: the one index of
+the count by name, for a service that gives names ("Waiting rows by name"). The
+two opt-ins need each other in no way and are included in any order.
 
 **Upgrading** needs no consumer change at any step: the included changelog
 applies the missing changesets on the next start (nullable columns only, no
@@ -1159,8 +1174,10 @@ Since 1.13.0 a pod limits such a receiver:
   ORIGIN - scheme, host and port, the scheme's default port left out - so one host is one
   receiver whatever the paths; its Kafka
   publisher names none (a broker out of reach is the claim pause's). A service's own
-  CONCURRENT publisher is limited only once it names its receivers - name what answers, or
-  hangs, together:
+  CONCURRENT publisher is limited only once it names its receivers. Its names are compared as
+  they are given, whatever its scheme: the lower case and the default port (80 for http, 443
+  for https) are the HTTP publisher's own, so `sftp://h` and `sftp://h:22` would be two
+  receivers. Name what answers, or hangs, together:
 
   ```java
   public String receiver(OutboxEvent e) { return clientNameOf(e); }  // null = never limited
@@ -1197,7 +1214,10 @@ What the limit costs, and where it ends:
   attempt. A blocking call that does not hear the interrupt still keeps its thread, and with it
   one slot of the lane, until the pod restarts: a limited receiver that keeps hanging that way
   costs a pod about one more slot per send bound, where it could take all of them within one
-  bound up to 1.12.0. The remedy is a read timeout on the client.
+  bound up to 1.12.0. When such a call does return after all, its thread goes on with the rest
+  of its key's run, which no longer counts against the receiver either: for that moment a
+  limited receiver can hold one run more than its slots. The remedy is a read timeout on the
+  client.
 - **Per pod, in memory.** Every pod learns by its own sends, and a restarted pod learns
   again. A limited receiver holds one slot on each pod.
 - **One origin is one receiver.** Several backends behind one gateway address are one
@@ -1314,9 +1334,11 @@ switch on later.
    includes it and pays for none of them.
 2. set `opentmf.outbox.priority.enabled: true`.
 
-With the switch on and an index missing or invalid, the start is refused with
-one error that names each such index and the changelog. Without the indexes
-every claim would read the whole backlog.
+With the switch on and an index missing or invalid, the service starts and the
+relay claims as with the switch off - without the indexes every claim by class
+would read the whole backlog. The gauges by class read NaN meanwhile; the counter
+and the timer by class count from the start. The pod goes over by itself once
+all four stand: "The indexes of an opt-in" below.
 
 **On a large table, without a build at a start.** The first start that includes
 the changelog lasts as long as the build, and a start-up probe that ends sooner
@@ -1340,8 +1362,8 @@ builds the indexes itself, while it runs - a supported way:
    it and run the statement again. The file's four `comment on index` statements
    only describe the indexes; run them too if your databases are compared with
    one another - the changeset does not, once it is marked ran.
-3. Set `opentmf.outbox.priority.enabled: true` at a later start. The check at
-   the start asks for the four names, valid - not for who built them.
+3. Set `opentmf.outbox.priority.enabled: true`, before the build or after it.
+   The pod asks for the four names, valid - not for who built them.
 
 The second changelog may be included at that start, later, or never: over four
 valid indexes of these names its changeset is marked ran and touches none.
@@ -1478,6 +1500,178 @@ the claim and of the gauges by class - and that no statement of the relay
 without classes ever reads a class index - under custom and generic plans, on
 fresh statistics, on statistics taken while nothing was open and on a table
 never analysed.
+
+### Waiting rows by name (1.13.0)
+
+The gauges by lane say that rows wait, not which: an order confirmation behind
+100,000 reports looks like the reports. A service can give names to groups of
+its `aggregateType`s and see the waiting rows of each:
+
+```yaml
+opentmf:
+  outbox:
+    names:
+      orders: [productOrder, serviceOrder]
+      print: [document]
+```
+
+- **What is counted.** Every open row once, on both lanes, under the name that
+  lists its `aggregateType`: as `due`, `held` (its hold or its backoff has not
+  passed) or `parked`; and how long the oldest due row has waited
+  (`relay-lag`). A row being sent is `due` until it is booked, so a receiver
+  that hangs shows in both. A row whose kind no name lists counts under `other`, so the
+  names together are always the whole. Rows written before the upgrade are
+  counted too: nothing is stored on a row. The meters are in "Metrics",
+  `opentmf.outbox.name.*`; the ones by lane keep their names, tags and values.
+- **With the priority classes on,** `opentmf.outbox.name.priority.*` give the
+  same four by name and class, for the CONCURRENT lane, the one whose claim
+  reads a class.
+- **Measuring only.** No name changes which row leaves next, on either lane.
+- **The names are fixed at the start,** checked there, and never taken from a
+  row: 20 at most; a lower-case letter, then lower-case letters, digits and
+  `-`, 40 characters at most; not `other`. Each lists at least one kind,
+  written exactly as the rows carry it (`Order` is not `order`), and a kind is
+  listed once. A list that breaks a rule refuses the start, saying which.
+- **It fails alone.** The figures are read after the gauges by lane, on their
+  schedule (`metrics-refresh`), each statement under a time limit of 5 seconds.
+  A reading that fails or runs into the limit leaves these meters NaN until the
+  next one succeeds, writes a WARN line, and changes no other gauge's value. It
+  can make them older: all are read by one thread, so a slow count delays the
+  next refresh of every gauge (`metrics-age` shows it). A scrape never reads the
+  database.
+
+**Switching on takes two steps:**
+
+1. include the changelog of the index, after the library's own:
+
+   ```xml
+   <include file="db/changelog/opentmf-outbox.sql" relativeToChangelogFile="false"/>
+   <include file="db/changelog/opentmf-outbox-names.sql" relativeToChangelogFile="false"/>
+   ```
+
+   It builds one partial index over the open rows, `ix_outbox_names`,
+   `CONCURRENTLY`.
+2. set `opentmf.outbox.names`.
+
+With names given and the index missing or invalid, the service starts, the
+meters by name read NaN and their statement is not run; the pod reads them by
+itself once the index stands ("The indexes of an opt-in" below). A service that
+gives no name includes nothing: no index, no statement and no meter.
+
+**On a large table, without a build at a start.** The build reads the whole
+table, and the start that first includes the changelog lasts as long as it
+does. Appends and the relay of the running pods go on meanwhile, but a start-up
+probe that ends sooner kills the pod in the middle, and the next start begins
+again. Give the probe the time - or roll 1.13.0 without this changelog, run this
+statement yourself, while the service runs and outside a transaction, and
+include the changelog at a later start:
+
+```sql
+create index concurrently ix_outbox_names on outbox (aggregate_type, parked_on, next_attempt_on, claimed_until, release_at, created_on, lane, priority) where coalesce(cancelled_on, relayed_on) is null;
+```
+
+Over a valid index of this name the changelog is marked ran and builds nothing.
+A build that fails leaves an INVALID index: `drop index concurrently` it and run
+the statement again. Copy it exactly: PostgreSQL matches the condition by its
+text, and over an index that differs the count would read the whole table. So an
+index of another shape is not used: the meters stay NaN and one WARN names it.
+
+**What it costs - measured** on PostgreSQL 18.1 with 1 GB of memory, its default
+settings and rows of about 1 kB. The table was eleven times the memory; the open
+rows lay scattered over all of it, two thirds of them ORDERED:
+
+| Open rows | In a table of | Index | Built in | By name | By name and class | The gauges by lane, beside them |
+|---|---|---|---|---|---|---|
+| 100,000 | 11,000,000 rows, 12 GB | 6.6 MB | 32 s | 30-44 ms | 32-59 ms | 25-144 ms |
+| 1,000,000 | 10,000,000 rows, 11 GB | 64 MB | 31 s | 0.41-0.53 s | 0.52-0.61 s | 0.12-0.26 s |
+| either, without the index | | | | 12-17 s | 12-17 s | |
+
+- **Its bad case is a large backlog on a table that is not vacuumed.** The index
+  alone answers only for pages a vacuum has marked; for the others PostgreSQL
+  reads the rows. Right after a fifth of the open rows had been updated, with
+  autovacuum off, 100,000 open rows took 0.5 s once and 0.1 s after that, but
+  1,000,000 took 24 s, then 10 s - past the limit of 5 seconds, so the meters by
+  name read NaN until a vacuum had run. The count behind the gauges by lane had
+  the same trouble there: 27 s, then 16 s. Keep autovacuum on for this table.
+- **Every pod reads them,** at every `metrics-refresh`: with a very large backlog
+  and many pods, lengthen it.
+- **Writes:** 20,000 ORDERED rows - append, lease, booking - wrote about 4 MB more
+  write-ahead log with the index, some 200 bytes a row: 406 MB instead of 402 in
+  one round, 535 instead of 531 in the other, most of it whole pages logged after
+  a checkpoint. No difference in time could be told from the noise of the machine.
+- **Not measured:** other hardware, a backlog that lies together in the table
+  (it should be cheaper), and a table under full load at the same time.
+
+`OutboxPriorityPlanIT` pins both statements to this one index, under custom and
+generic plans, on fresh statistics, on statistics taken while nothing was open
+and on a table never analysed (there the open rows are read beside it) - and that
+no other statement of the library ever reads it.
+
+### The indexes of an opt-in (1.13.0)
+
+The priority classes and the count by name each read indexes of their own. A
+feature that is switched on **never refuses a start** for a missing or invalid
+one; it waits:
+
+- **The pod looks** at its start and again at every `metrics-refresh`: one small
+  query of the catalogue, and only while one of the two is switched on.
+- **While an index is missing or invalid,** the relay claims with the statements
+  it uses without the classes, and what would read the index reads NaN. A WARN
+  names the missing and the invalid ones and the changelog, once for each change:
+  four indexes built one after the other can say it several times. An index that
+  is still being built is invalid too.
+- **An index of the right name and another shape** is named in a WARN as well.
+  The priority classes run all the same - a claim may cost more, nothing else -
+  while the count by name waits for the right one.
+- **Once all of them stand,** the pod goes over by itself, without a restart, and
+  says so in one INFO line. It goes back the same way when one is dropped. Pods
+  that have gone over and pods that have not work on one table: a key's order
+  does not depend on it.
+- **`opentmf.outbox.indexes.missing`,** tagged by `feature` (`priority`,
+  `names`), counts the indexes it waits for: 0 when the feature runs, NaN
+  before the first look has succeeded. It exists only for a feature that is
+  switched on, and is worth an alert: a feature that waits for long is one
+  somebody believes to be on.
+- A look that fails changes nothing: the last answer stays.
+
+A missing COLUMN is another matter: without the library's own changelog the
+start is still refused.
+
+**Building them from the service's own code,** for a service that may not build
+in its start and has nobody to run SQL by hand. After the start, on a thread of
+its own:
+
+1. take a connection of its own in auto-commit mode - `CREATE INDEX
+   CONCURRENTLY` refuses to run inside a transaction;
+2. let one pod at a time do it: `select pg_try_advisory_lock(<a number of your
+   own>)`; when it answers `false`, leave, or try again later. **Not
+   `pg_advisory_lock`:** a pod that waits inside that statement holds a snapshot,
+   the concurrent build waits for every older snapshot, and the two wait for each
+   other;
+3. for each index, look at `pg_index.indisvalid`: valid - leave it; there and
+   invalid - it is still being built, by a migration or a person, or its build
+   failed: while `pg_stat_progress_create_index` has a row for the table, leave
+   and try again later, else `drop index concurrently`; then run the changelog's
+   `create` statement, copied exactly;
+4. `select pg_advisory_unlock(<the number>)` on the same connection, and close
+   it. The connection must keep its session: not through a pooler in transaction
+   mode.
+
+An invalid index is never read, and still costs every write until it is dropped.
+A build waits for the transactions open when it starts; a long one makes it
+long, and stops nothing else. The changelog included at a later start finds the
+valid indexes and is marked ran.
+
+### Beside JSqlParser (1.13.0)
+
+Spring Data JPA parses every native query of every repository with JSqlParser as
+soon as an application has that parser on its class path, whoever brought it, and
+refuses to start with a query the parser cannot read. The library's own
+repository is kept out of this: it never uses the parser. Nothing has to be set,
+and the application's repositories keep the behaviour they have. A context that
+creates the library's repository without its auto-configuration, a test slice for
+example, still parses the queries; all of them are written so that JSqlParser 5.3
+and 5.4 read them.
 
 ### Named HTTP clients (`OutboxClientProfileResolver`)
 
@@ -1947,8 +2141,8 @@ The library is self-contained for consumer testing — no test-jar needed:
 
 ### Upgrading to 1.13.0
 
-Two things change in the relay by themselves; the priority classes change
-nothing until a service switches them on.
+Two things change in the relay by themselves; the priority classes and the
+count by name change nothing until a service switches them on.
 
 - **A receiver that hangs or fails slowly holds one CONCURRENT slot per pod**
   ("A receiver that hangs or fails slowly"), for the library's HTTP publisher
@@ -1964,7 +2158,8 @@ nothing until a service switches them on.
 - **A record too large for Kafka is parked at its first attempt** ("A record
   too large for Kafka"), where it was retried through its whole budget.
 
-Three things to do, the third only for a service that wants the classes.
+Four things to do, the third only for a service that wants the classes and the
+fourth only for one that wants to count its waiting rows by name.
 
 **First: re-paste the ops OAS fragment.** A service that publishes the ops
 routes pastes `META-INF/openapi/opentmf-outbox-ops.oas.yaml` into its own OAS
@@ -2031,6 +2226,18 @@ build them while the service runs ("On a large table, without a build at a
 start" under "Priority classes").
 The indexes hold open CONCURRENT rows only, so they stay small; their build
 still reads the whole table, as every index build does.
+
+**Fourth, only to count the waiting rows by name:** include
+`db/changelog/opentmf-outbox-names.sql` and set `opentmf.outbox.names` -
+"Waiting rows by name" has the steps, the meters and the cost. Its one index is
+built like those of the classes, with the same word on the start-up probe; it
+holds the open rows of BOTH lanes, so ORDERED rows pay for it too.
+
+**A service that keeps a list of the library's loggers** adds
+`org.opentmf.outbox.internal.OutboxSlowReceivers` (the receivers limited, on by
+default) and, with the classes or names switched on,
+`org.opentmf.outbox.internal.OutboxOptInIndexes`; with names also
+`org.opentmf.outbox.internal.OutboxNameMetrics`.
 
 API: `OutboxAppend` has one more component, `priority`, and keeps its
 nine-argument constructor; `OutboxRowView` has one more component, `priority`,
@@ -2402,10 +2609,11 @@ Accepted survivors, each reviewed:
 | `OutboxHttpClients` | the Jetty and Reactor branches (no coverage); the clients' read timeouts; `present` → false | Neither client is on the unit-test classpath, by design; Apache's (picked here since 1.12.0) and the JDK's connect timeouts are the stalled-connect cells of `OutboxHttpClientsTests`, their read timeouts the suite's F4 on both clients |
 | `OutboxSlowReceivers` (1.13.0) | `succeeded` / `failedFast` / `widened` / `endUnlessHeardSince` returning true; `failed`'s `failures > 0` boundary | Log-only: the return value decides the WARN line and a recount of the gauge, which counts the same receivers again. `widened` also starts a limited receiver's run of slow failures over, which nothing reads before the limit ends, and its end starts the run over too |
 | `OutboxSlowReceivers` (1.13.0) | `heardSince` / `endUnlessHeardSince` `>` vs `>=`; `forgetTheSilent` `<=` vs `<` | Equivalent: the two differ only when a receiver was heard of at the very nanosecond the silence ends, or with exactly 1,000 receivers kept |
+| `OutboxOptInIndexes.priorityShapes` (1.13.0) | returns an empty map | Read once, as the enum of the features loads - before PIT puts the mutant in. `OutboxOptInIndexesTests` asserts the four names and their shapes |
 
 `NO_COVERAGE` entries (the Kafka publisher bean method, the lambda of the Kafka publisher's
 transactional send) are exercised by the Testcontainers ITs, which the posture deliberately
-keeps out of PIT (unit tests only) - so is the whole of `OutboxSchemaCheck`, whose every refusal
+keeps out of PIT (unit tests only) - so is the whole of `OutboxSchemaCheck`, whose refusal
 `OutboxSchemaCheckIT` asserts against a real database; the other auto-configuration bean methods are covered by
 `KafkaLessStartupTests` since 1.2.1, and the ops controller's mutants are all
 killed by `OutboxOpsRoutingTests` since 1.7.0.

@@ -32,12 +32,12 @@ next one tries again.
   with it off and pods of 1.12.0 keep every key's order together on one table.
   **To switch on,** include the new opt-in changelog `db/changelog/opentmf-outbox-priority.sql`
   after the library's own - four partial indexes over the open CONCURRENT rows, built
-  `CONCURRENTLY` - and set the property; with the switch on and an index missing or invalid the
-  start is refused, naming each. A service that does not switch on includes nothing and pays for
-  no index. A service with a large table may build the four itself while it runs and switch on at
-  a later start: README "Priority classes" has the steps and the statements, and over four valid
-  indexes the opt-in changelog is marked ran and rebuilds none. An index of the right name that
-  differs from the library's is named in one WARN at the start.
+  `CONCURRENTLY` - and set the property. While an index is missing or invalid the relay claims as
+  with the switch off, and goes over by itself once all four stand (below). A service that does
+  not switch on includes nothing and pays for no index. A service with a large table may build the
+  four itself while it runs: README "Priority classes" has the steps and the statements, and over
+  four valid indexes the opt-in changelog is marked ran and rebuilds none. An index of the right
+  name that differs from the library's is named in one WARN.
   **Limits, all in README "Priority classes":** the CONCURRENT lane only - an ORDERED row is sent
   in `id` order whatever its class (one WARN per pod says so; the library's Kafka publisher is
   ORDERED unless `opentmf.outbox.kafka.lane=CONCURRENT`); the class orders the claims, so a row
@@ -90,6 +90,32 @@ next one tries again.
   `relay-lag` by class leaves parked rows out, so it grows only while a class is not served;
   `wait` is the time from the instant a row became deliverable to the start of the send that
   relayed it, for rows relayed at their first attempt.
+
+- **The waiting rows by names a service gives** - off unless `opentmf.outbox.names` is set. A
+  name lists the `aggregateType`s that count under it; every other row counts under `other`. Four
+  gauges by `name` over both lanes: `opentmf.outbox.name.due`, `.held` (its hold or its backoff
+  has not passed), `.parked` and `.relay-lag` (the oldest due row's wait); with the priority
+  classes on, the same four by `name` and `priority` for the CONCURRENT lane,
+  `opentmf.outbox.name.priority.*`. Measuring only: the order in which rows leave does not
+  change. No column is added, so rows written before count too. At most 20 names, checked at the
+  start. The figures are read after the gauges by lane and fail alone.
+  **To switch on,** include the new opt-in changelog `db/changelog/opentmf-outbox-names.sql` after
+  the library's own - one partial index over the open rows, built `CONCURRENTLY` - and set the
+  names; while the index is missing, invalid or of another shape the meters read NaN and nothing
+  is read. A service without names has no index, no statement and no meter. The index holds the rows of BOTH
+  lanes: ORDERED rows pay for it too. README "Waiting rows by name" has the steps, a way to build
+  the index while the service runs, and the cost as measured: 100,000 open rows in a table of
+  12 GB were counted in about 40 ms, 1,000,000 in about half a second; right after a fifth of the
+  1,000,000 had been updated and not yet vacuumed it took 10 to 24 seconds, past the limit of 5,
+  and the meters read NaN until a vacuum.
+
+- **A missing opt-in index never refuses a start.** With the priority classes or the names
+  switched on, each pod looks for their indexes at its start and at every `metrics-refresh`; the
+  feature waits while one is missing or invalid, and goes over - or back - by itself, without a
+  restart. A WARN says what is missing, once for each change, and the new gauge `opentmf.outbox.indexes.missing`, by
+  `feature` (`priority`, `names`), counts it: 0 when the feature runs. With neither switched on
+  there is no look, no statement and no gauge. README "The indexes of an opt-in" also has the
+  steps for a service that builds them from its own code.
 
 - **The ops row view carries the class:** `OutboxRowView.priority` and the fragment's
   `OutboxRow.priority`, null for a row without a class - every row an earlier version wrote. The

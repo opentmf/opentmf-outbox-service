@@ -17,6 +17,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -162,6 +163,8 @@ class OutboxRelayWorker {
    */
   private OutboxPriorityTurns turns;
 
+  private BooleanSupplier claimByClass = () -> true;
+
   /**
    * The CONCURRENT rows this pod holds in the lane's queue, not yet sending (1.9.0): a claim never
    * takes one of them again. Up to 1.8.0 a queued row whose lease lapsed was claimed again by the
@@ -297,6 +300,16 @@ class OutboxRelayWorker {
     relayObservation = observation;
   }
 
+  /**
+   * With the priority classes switched on, whether THIS claim reads them (1.13.0): asked before
+   * every CONCURRENT claim, on the relay thread. While it says no the claim is the one without
+   * classes; a pod may go over and back at any claim, as pods with and without the classes share
+   * one table: the key locks, the re-check and a key's run are the same for both.
+   */
+  void claimByClassWhile(BooleanSupplier indexesStand) {
+    claimByClass = indexesStand;
+  }
+
   /** The text of a failed attempt's {@code last_error}, from the consumer's bean (1.12.0). */
   void describeFailures(OutboxFailureText text) {
     failureText = text;
@@ -419,7 +432,7 @@ class OutboxRelayWorker {
     try {
       long startedAt = System.nanoTime();
       Claimed claimed =
-          properties.getPriority().isEnabled()
+          properties.getPriority().isEnabled() && claimByClass.getAsBoolean()
               ? tx.execute(status -> claimConcurrentByClass(clock.now(), room))
               : tx.execute(status -> claimConcurrent(clock.now(), room));
       return committed(claimed, startedAt);
