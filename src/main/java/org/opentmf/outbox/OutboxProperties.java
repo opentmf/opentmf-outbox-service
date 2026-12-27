@@ -487,7 +487,8 @@ public class OutboxProperties {
      * Whether the CONCURRENT lane's claim reads the rows' classes. {@code false} (the default):
      * the relay claims exactly as up to 1.12.0, and a class given at append is stored and ignored
      * - so a service can write classes first and switch on later. {@code true} needs the indexes
-     * of {@code db/changelog/opentmf-outbox-priority.sql}; the start is refused without them.
+     * of {@code db/changelog/opentmf-outbox-priority.sql}: while one is missing or invalid the
+     * relay claims as if this were {@code false}, and goes over by itself once they stand.
      */
     private boolean enabled;
 

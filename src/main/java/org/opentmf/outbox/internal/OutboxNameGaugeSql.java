@@ -1,0 +1,57 @@
+package org.opentmf.outbox.internal;
+
+/**
+ * The gauge queries BY NAME (1.13.0), as native SQL constants - run by {@link
+ * OutboxEventRepository} only while {@code opentmf.outbox.names} holds a name, and pinned by {@code
+ * OutboxNamePlanIT} with the very same text. Each groups the open rows by {@code aggregate_type};
+ * every kind that is not listed comes back as one row with a null {@code kind}, so an answer never
+ * has more rows than the configuration has kinds, whatever the table holds.
+ *
+ * <p>An open row counts in exactly one column: {@code parked}, or {@code held} while its hold or
+ * its backoff has not passed, or {@code due} - a row under a lease included, until it is booked.
+ * {@code since} is the instant the oldest due row became deliverable, as {@link
+ * OutboxGaugeSql#OPEN_SINCE} takes it.
+ *
+ * <p>Both are answered from {@code ix_outbox_names} alone, whose condition they repeat to the
+ * letter: "open" is written {@code coalesce(cancelled_on, relayed_on) is null} here and nowhere
+ * else, so no other statement of the library can be planned onto that index, and these can be
+ * planned onto no other. Their cost grows with the open rows, never with the relayed history.
+ */
+final class OutboxNameGaugeSql {
+
+  /** The rows of both lanes, by kind. */
+  static final String BY_KIND =
+      """
+      select case when aggregate_type in (:kinds) then aggregate_type end as kind,
+        cast(null as varchar) as priority,
+        count(*) filter (where parked_on is null and next_attempt_on <= :now
+          and (release_at is null or release_at <= :now)) as due,
+        count(*) filter (where parked_on is null
+          and (next_attempt_on > :now or release_at > :now)) as held,
+        count(*) filter (where parked_on is not null) as parked,
+        min(greatest(created_on, coalesce(release_at, created_on)))
+          filter (where parked_on is null and next_attempt_on <= :now
+            and (release_at is null or release_at <= :now)) as since
+      from outbox
+      where coalesce(cancelled_on, relayed_on) is null
+      group by 1""";
+
+  /** The CONCURRENT lane's rows, by kind and class; an unknown class is NORMAL, as none is. */
+  static final String BY_KIND_AND_CLASS =
+      """
+      select case when aggregate_type in (:kinds) then aggregate_type end as kind,
+        case when priority in ('HIGH', 'LOW') then priority else 'NORMAL' end as priority,
+        count(*) filter (where parked_on is null and next_attempt_on <= :now
+          and (release_at is null or release_at <= :now)) as due,
+        count(*) filter (where parked_on is null
+          and (next_attempt_on > :now or release_at > :now)) as held,
+        count(*) filter (where parked_on is not null) as parked,
+        min(greatest(created_on, coalesce(release_at, created_on)))
+          filter (where parked_on is null and next_attempt_on <= :now
+            and (release_at is null or release_at <= :now)) as since
+      from outbox
+      where lane = 'CONCURRENT' and coalesce(cancelled_on, relayed_on) is null
+      group by 1, 2""";
+
+  private OutboxNameGaugeSql() {}
+}

@@ -38,6 +38,9 @@ import tools.jackson.databind.ObjectMapper;
  * a flood of one class, keys that hold rows of two classes, a key of 100,000 rows, a class whose
  * keys are all backing off. And every statement of the relay WITHOUT classes keeps its plan with
  * the class indexes present: none of them ever reads one.
+ *
+ * <p>The opt-in index of the count BY NAME is there throughout, as in a service that uses both:
+ * the two statements by name read it alone, and no other statement of the library ever reads it.
  */
 @Testcontainers
 @TestMethodOrder(OrderAnnotation.class)
@@ -62,7 +65,9 @@ class OutboxPriorityPlanIT {
           Map.entry("upTo", "bigint"),
           Map.entry("limit", "int"),
           Map.entry("ids", "varchar"),
-          Map.entry("heads", "varchar"));
+          Map.entry("heads", "varchar"),
+          Map.entry("kindA", "varchar"),
+          Map.entry("kindB", "varchar"));
 
   private static final List<String> PLAN_MODES = List.of("force_custom_plan", "force_generic_plan");
 
@@ -76,6 +81,9 @@ class OutboxPriorityPlanIT {
           "outbox_pkey");
 
   private static final String PRIORITY_INDEX = "ix_outbox_priority_";
+
+  /** The opt-in index of the count by name ({@code db/changelog/opentmf-outbox-names.sql}). */
+  private static final String NAMES_INDEX = "ix_outbox_names";
 
   /** One claim of eight rows: a handful of index descents per key walked, in three classes. */
   private static final long BUFFER_BOUND = 900;
@@ -122,7 +130,10 @@ class OutboxPriorityPlanIT {
   @BeforeAll
   static void schemaAndRelayedHistory() throws Exception {
     for (String changelog :
-        List.of("db/changelog/opentmf-outbox.sql", "db/changelog/opentmf-outbox-priority.sql")) {
+        List.of(
+            "db/changelog/opentmf-outbox.sql",
+            "db/changelog/opentmf-outbox-priority.sql",
+            "db/changelog/opentmf-outbox-names.sql")) {
       new CommandScope("update")
           .addArgumentValue("url", postgres.getJdbcUrl())
           .addArgumentValue("username", postgres.getUsername())
@@ -539,6 +550,55 @@ class OutboxPriorityPlanIT {
     }
   }
 
+  // ------------------------------------------- the count by name
+
+  private static final Map<String, String> NAME_GAUGES =
+      Map.of(
+          "by name", OutboxNameGaugeSql.BY_KIND,
+          "by name and class", OutboxNameGaugeSql.BY_KIND_AND_CLASS);
+
+  /** Both statements by name, under both plan modes: their own index and nothing else. */
+  private static void assertNameGauges(String state, long bufferBound) throws Exception {
+    assertNameGauges(state, bufferBound, true);
+  }
+
+  /**
+   * @param indexAlone false for a table never analysed: its unknown size makes the planner take the
+   *     same one index and then the open rows it names, not the index alone
+   */
+  private static void assertNameGauges(String state, long bufferBound, boolean indexAlone)
+      throws Exception {
+    for (Map.Entry<String, String> gauge : NAME_GAUGES.entrySet()) {
+      for (String mode : PLAN_MODES) {
+        JsonNode explained =
+            explain(
+                gauge.getValue().replace(":kinds", ":kindA, :kindB"),
+                mode,
+                Map.of("now", "now()", "kindA", "'stale'", "kindB", "'nothing'"));
+        JsonNode plan = explained.get("Plan");
+        List<JsonNode> all = nodes(plan, new ArrayList<>());
+        String what = state + ": " + gauge.getKey() + " " + mode;
+        assertNoTableScan(what, all);
+        assertThat(indexes(all)).as(what).containsExactly(NAMES_INDEX);
+        if (indexAlone) {
+          assertThat(all).as(what).noneMatch(n -> n.get("Node Type").asString().contains("Heap"));
+        }
+        long buffers =
+            plan.get("Shared Hit Blocks").asLong() + plan.get("Shared Read Blocks").asLong();
+        System.out.printf(
+            "PLAN-FIGURES: %s | %s | %s | %d buffers %.2f ms%n",
+            gauge.getKey(), state, mode, buffers, explained.get("Execution Time").asDouble());
+        assertThat(buffers).as(what + ": buffers read").isLessThanOrEqualTo(bufferBound);
+      }
+    }
+  }
+
+  @Test
+  @Order(12)
+  void theCountByName_idle_neverReadsTheRelayedRows() throws Exception {
+    assertNameGauges("idle", 30);
+  }
+
   // ------------------------------------------- the statements without classes
 
   /** The production backlog of {@link OutboxClaimPlanIT}, its rows in three classes and none. */
@@ -610,8 +670,8 @@ class OutboxPriorityPlanIT {
         List<JsonNode> all =
             nodes(explain(statement.getValue(), mode, args).get("Plan"), new ArrayList<>());
         assertThat(indexes(all))
-            .as("%s: %s under %s reads no class index", state, statement.getKey(), mode)
-            .noneMatch(index -> index.startsWith(PRIORITY_INDEX));
+            .as("%s: %s under %s reads no opt-in index", state, statement.getKey(), mode)
+            .noneMatch(index -> index.startsWith(PRIORITY_INDEX) || index.equals(NAMES_INDEX));
       }
     }
   }
@@ -631,6 +691,7 @@ class OutboxPriorityPlanIT {
     try {
       assertEveryClassStatementBounded("fresh statistics");
       assertTheStatementsWithoutClassesNeverReadAClassIndex("fresh statistics");
+      assertNameGauges("fresh statistics", 5_000);
     } finally {
       execute("delete from outbox where aggregate_type = 'stale'");
     }
@@ -645,6 +706,7 @@ class OutboxPriorityPlanIT {
     try {
       assertEveryClassStatementBounded("analysed empty, then a backlog");
       assertTheStatementsWithoutClassesNeverReadAClassIndex("analysed empty, then a backlog");
+      assertNameGauges("analysed empty, then a backlog", 300_000);
     } finally {
       execute(
           "delete from outbox where aggregate_type = 'stale'",
@@ -670,6 +732,7 @@ class OutboxPriorityPlanIT {
     try {
       assertEveryClassStatementBounded("never analysed");
       assertTheStatementsWithoutClassesNeverReadAClassIndex("never analysed");
+      assertNameGauges("never analysed", 300_000, false);
     } finally {
       execute(
           "delete from outbox where aggregate_type = 'stale'",

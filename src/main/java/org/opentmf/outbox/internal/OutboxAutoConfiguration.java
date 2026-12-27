@@ -5,6 +5,7 @@ import io.micrometer.observation.ObservationRegistry;
 import io.micrometer.tracing.Tracer;
 import io.micrometer.tracing.propagation.Propagator;
 import java.time.Clock;
+import java.util.ArrayList;
 import java.util.List;
 import javax.sql.DataSource;
 import org.opentmf.outbox.OutboxClientProfileResolver;
@@ -15,6 +16,7 @@ import org.opentmf.outbox.OutboxProperties;
 import org.opentmf.outbox.OutboxPublisher;
 import org.opentmf.outbox.OutboxRelayedListener;
 import org.opentmf.outbox.OutboxWriter;
+import org.opentmf.outbox.internal.OutboxOptInIndexes.Feature;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.AutoConfigurationPackage;
@@ -66,19 +68,15 @@ public class OutboxAutoConfiguration {
   static final String SCHEMA_CHECK = "outboxSchemaCheck";
 
   /**
-   * Refuses the start when the library's newest changeset has not been applied (1.12.0), or when
-   * the priority classes are switched on without their indexes (1.13.0): after
+   * Refuses the start when a column changeset of the library has not been applied (1.12.0): after
    * the database initialisation (Liquibase applies the included changelog first), before the
    * EntityManagerFactory - see {@link OutboxSchemaCheck}. No single DataSource: nothing to check.
    */
   @Bean(SCHEMA_CHECK)
   @DependsOnDatabaseInitialization
-  OutboxSchemaCheck outboxSchemaCheck(
-      ObjectProvider<DataSource> dataSource, OutboxProperties properties) {
+  OutboxSchemaCheck outboxSchemaCheck(ObjectProvider<DataSource> dataSource) {
     DataSource unique = dataSource.getIfUnique();
-    return unique == null
-        ? null
-        : OutboxSchemaCheck.check(unique, properties.getPriority().isEnabled());
+    return unique == null ? null : OutboxSchemaCheck.check(unique);
   }
 
   /** The EntityManagerFactory starts after the schema check, so its error is the one shown. */
@@ -141,24 +139,55 @@ public class OutboxAutoConfiguration {
     return new OutboxBackoff(properties);
   }
 
+  /**
+   * Whether the indexes of the features that are switched on stand (1.13.0); a feature whose index
+   * is missing or invalid waits for it. With none switched on it asks the database nothing.
+   */
+  @Bean
+  OutboxOptInIndexes outboxOptInIndexes(
+      ObjectProvider<MeterRegistry> registry,
+      OutboxEventRepository repository,
+      OutboxProperties properties) {
+    List<Feature> switchedOn = new ArrayList<>();
+    if (properties.getPriority().isEnabled()) {
+      switchedOn.add(Feature.PRIORITY);
+    }
+    if (!properties.getNames().isEmpty()) {
+      switchedOn.add(Feature.NAMES);
+    }
+    return new OutboxOptInIndexes(
+        repository,
+        switchedOn,
+        registry.getIfAvailable(io.micrometer.core.instrument.simple.SimpleMeterRegistry::new));
+  }
+
   @Bean
   OutboxMetrics outboxMetrics(
       ObjectProvider<MeterRegistry> registry,
       OutboxEventRepository repository,
       OutboxProperties properties,
-      OutboxClock clock) {
+      OutboxClock clock,
+      OutboxOptInIndexes indexes) {
     // No registry bean (a consumer without actuator) = a simple local registry: the relay
     // keeps working, the gauges just have no exporter. Consumers with actuator get the real
     // one automatically.
+    MeterRegistry meters =
+        registry.getIfAvailable(io.micrometer.core.instrument.simple.SimpleMeterRegistry::new);
     OutboxMetrics metrics =
-        new OutboxMetrics(
-            registry.getIfAvailable(io.micrometer.core.instrument.simple.SimpleMeterRegistry::new),
-            repository,
-            properties.getMetricsRefresh(),
-            clock);
+        new OutboxMetrics(meters, repository, properties.getMetricsRefresh(), clock);
     metrics.shutdownJoin(properties.getShutdownJoin());
+    metrics.lookAt(indexes);
     if (properties.getPriority().isEnabled()) {
       metrics.byPriorityClass(); // the meters by class exist only with the classes switched on
+    }
+    if (!properties.getNames().isEmpty()) { // without names no meter and no statement by name
+      metrics.byName(
+          new OutboxNameMetrics(
+              meters,
+              properties.getNames(),
+              properties.getPriority().isEnabled(),
+              new OutboxNameReading(repository, properties.getNames()),
+              clock));
     }
     return metrics;
   }
@@ -205,7 +234,8 @@ public class OutboxAutoConfiguration {
       OutboxClock clock,
       OutboxSendHeartbeat heartbeat,
       ObjectProvider<ObservationRegistry> observationRegistry,
-      OutboxFailureText failureText) {
+      OutboxFailureText failureText,
+      OutboxOptInIndexes indexes) {
     // the post-relay seam: zero or more consumer beans, invoked in bean order inside the
     // booking transaction that stamps relayed_on (see OutboxRelayedListener)
     OutboxRelayWorker worker =
@@ -226,6 +256,8 @@ public class OutboxAutoConfiguration {
     worker.observeRounds(relayObservation(observationRegistry));
     // a failed attempt's last_error: the consumer's text, else the text up to 1.11.0
     worker.describeFailures(failureText);
+    // the claim by priority class only while its indexes stand
+    worker.claimByClassWhile(() -> indexes.stand(Feature.PRIORITY));
     return worker;
   }
 

@@ -283,6 +283,55 @@ public interface OutboxEventRepository
   @Query(value = OutboxPriorityGaugeSql.IN_FLIGHT, nativeQuery = true)
   ClassCounts countInFlightByClass(@Param("now") OffsetDateTime now);
 
+  /** An index of the outbox table; the definition is for the reader of a line. */
+  interface TableIndex {
+    String getName();
+
+    boolean getValid();
+
+    String getColumns();
+
+    int getKeys();
+
+    boolean getUniqueIndex();
+
+    String getCondition();
+
+    String getDefinition();
+  }
+
+  /** The table's indexes - read only while a feature with indexes of its own is switched on. */
+  @QueryHints(@QueryHint(name = GAUGE_TIMEOUT_HINT, value = GAUGE_TIMEOUT_MILLIS))
+  @Query(value = OutboxGaugeSql.INDEXES, nativeQuery = true)
+  List<TableIndex> findIndexes();
+
+  /** The open rows of one listed kind, or of all others together ({@code kind} null). */
+  interface KindCounts {
+    String getKind();
+
+    String getPriority();
+
+    long getDue();
+
+    long getHeld();
+
+    long getParked();
+
+    Instant getSince();
+  }
+
+  /** The open rows of both lanes by kind ({@link OutboxNameGaugeSql}, 1.13.0). */
+  @QueryHints(@QueryHint(name = GAUGE_TIMEOUT_HINT, value = GAUGE_TIMEOUT_MILLIS))
+  @Query(value = OutboxNameGaugeSql.BY_KIND, nativeQuery = true)
+  List<KindCounts> countOpenByKind(
+      @Param("kinds") List<String> kinds, @Param("now") OffsetDateTime now);
+
+  /** The CONCURRENT lane's open rows by kind and priority class. */
+  @QueryHints(@QueryHint(name = GAUGE_TIMEOUT_HINT, value = GAUGE_TIMEOUT_MILLIS))
+  @Query(value = OutboxNameGaugeSql.BY_KIND_AND_CLASS, nativeQuery = true)
+  List<KindCounts> countOpenByKindAndClass(
+      @Param("kinds") List<String> kinds, @Param("now") OffsetDateTime now);
+
   /** The oldest open instant of each lane; {@code null} = no open row in that lane. */
   interface LaneSince {
     Instant getOrdered(); // a native timestamptz scalar comes back as Instant

@@ -24,6 +24,7 @@ import org.opentmf.outbox.internal.OutboxEventRepository.ClassCounts;
 import org.opentmf.outbox.internal.OutboxEventRepository.ClassSince;
 import org.opentmf.outbox.internal.OutboxEventRepository.LaneCounts;
 import org.opentmf.outbox.internal.OutboxEventRepository.LaneSince;
+import org.opentmf.outbox.internal.OutboxOptInIndexes.Feature;
 import org.springframework.context.SmartLifecycle;
 import org.springframework.context.event.EventListener;
 
@@ -137,6 +138,9 @@ class OutboxMetrics implements SmartLifecycle {
   /** Whether the classes are switched on: their meters exist, and a refresh reads them too. */
   private volatile boolean byClass;
 
+  /** Whether the indexes of the features switched on stand; null = they do (no feature, a test). */
+  private volatile OutboxOptInIndexes indexes;
+
   /** The meters by name, read after the gauges above; null without names. */
   private volatile OutboxNameMetrics byName;
 
@@ -245,6 +249,11 @@ class OutboxMetrics implements SmartLifecycle {
       relayedOfClass(priority);
       waitOfClass(priority);
     }
+  }
+
+  /** Has every refresh look at the indexes first, and read only what they serve (1.13.0). */
+  void lookAt(OutboxOptInIndexes optInIndexes) {
+    this.indexes = optInIndexes;
   }
 
   /** Has every refresh read the figures by name too, after its own ({@code names}, 1.13.0). */
@@ -370,11 +379,25 @@ class OutboxMetrics implements SmartLifecycle {
    * whatever became of them, and fail alone.
    */
   void refresh() {
+    OutboxOptInIndexes optIns = indexes;
+    if (optIns != null) {
+      optIns.look();
+    }
     refreshLanesAndClasses();
     OutboxNameMetrics names = byName;
-    if (names != null) {
-      names.refresh();
+    if (names == null) {
+      return;
     }
+    if (stand(Feature.NAMES)) {
+      names.refresh();
+    } else {
+      names.unknown();
+    }
+  }
+
+  private boolean stand(Feature feature) {
+    OutboxOptInIndexes optIns = indexes;
+    return optIns == null || optIns.stand(feature);
   }
 
   private void refreshLanesAndClasses() {
@@ -396,7 +419,7 @@ class OutboxMetrics implements SmartLifecycle {
                   parked.getConcurrent(),
                   inFlight.getConcurrent(),
                   openSince.getConcurrent())));
-      classes.set(byClass ? readClasses() : null);
+      classes.set(byClass && stand(Feature.PRIORITY) ? readClasses() : null);
       lastRefreshed.set(Instant.now());
     } catch (RuntimeException ex) {
       snapshot.set(Snapshot.NONE);

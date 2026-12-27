@@ -185,6 +185,11 @@ class OutboxNameMetrics {
     }
   }
 
+  /** Nothing is read while the index does not stand: every gauge reads NaN. */
+  void unknown() {
+    last.set(null);
+  }
+
   private void add(Map<Key, Values> values, List<KindRows> rows) {
     for (KindRows row : rows) {
       String name = nameOfKind.getOrDefault(row.kind(), OutboxProperties.OTHER_NAME);

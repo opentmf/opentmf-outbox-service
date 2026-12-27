@@ -4,14 +4,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.awaitility.Awaitility.await;
 
-import ch.qos.logback.classic.Level;
-import ch.qos.logback.classic.Logger;
-import ch.qos.logback.classic.spi.ILoggingEvent;
-import ch.qos.logback.core.read.ListAppender;
 import com.sun.net.httpserver.HttpServer;
-import com.zaxxer.hikari.HikariDataSource;
 import java.net.InetSocketAddress;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -19,7 +13,6 @@ import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Duration;
-import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -32,7 +25,6 @@ import org.opentmf.outbox.OutboxHeaders;
 import org.opentmf.outbox.OutboxMaintenanceService;
 import org.opentmf.outbox.OutboxRowView;
 import org.opentmf.outbox.OutboxTestApplication;
-import org.slf4j.LoggerFactory;
 import org.springframework.boot.WebApplicationType;
 import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.context.ConfigurableApplicationContext;
@@ -258,187 +250,5 @@ class OutboxSchemaCheckIT {
     try (ConfigurableApplicationContext context = start(false, "validate")) {
       assertThat(context.isRunning()).isTrue();
     }
-  }
-
-  // ------------------------------------------------ the indexes of the priority classes (1.13.0)
-
-  private static final String WITH_THE_CLASS_INDEXES = "classpath:db/test-changelog-priority.xml";
-
-  private static Throwable libraryError(Throwable failure) {
-    Throwable cause = failure;
-    while (cause != null && !(cause instanceof IllegalStateException)) {
-      cause = cause.getCause();
-    }
-    return cause;
-  }
-
-  /** The classes switched on without their indexes: refused, naming the four and the changelog. */
-  @Test
-  void theClassesOn_withoutTheirIndexes_refusesTheStart_namingEachIndexAndTheChangelog() {
-    Throwable failure =
-        catchThrowable(
-            () -> start(true, "validate", "classpath:db/test-changelog.xml", true).close());
-
-    assertThat(failure).as("the start is refused").isNotNull();
-    assertThat(libraryError(failure))
-        .as("the library's error is in the cause chain")
-        .isNotNull()
-        .hasMessageContaining("opentmf.outbox.priority.enabled is true")
-        .hasMessageContaining(
-            "missing: [ix_outbox_priority_keyed, ix_outbox_priority_unkeyed,"
-                + " ix_outbox_priority_since, ix_outbox_priority_parked]")
-        .hasMessageContaining("invalid: []")
-        .hasMessageContaining(OutboxSchemaCheck.PRIORITY_CHANGELOG);
-  }
-
-  /** The same database with the classes off starts: a service that uses no class needs none. */
-  @Test
-  void theClassesOff_withoutTheirIndexes_starts() {
-    try (ConfigurableApplicationContext context = start(true, "validate")) {
-      assertThat(context.isRunning()).isTrue();
-    }
-  }
-
-  /** The changelog of the class indexes included: the start goes on, with the four indexes. */
-  @Test
-  void theClassesOn_withTheirChangelogIncluded_starts() throws SQLException {
-    try (ConfigurableApplicationContext context =
-        start(true, "validate", WITH_THE_CLASS_INDEXES, true)) {
-      assertThat(context.isRunning()).isTrue();
-    }
-    for (String index : OutboxSchemaCheck.PRIORITY_INDEXES) {
-      sql(url, "select cast('" + index + "' as regclass)");
-    }
-  }
-
-  /**
-   * An index whose concurrent build failed is there but INVALID, and the planner never reads it:
-   * the start is refused naming it as invalid, not as missing - and no other.
-   */
-  @Test
-  void theClassesOn_oneIndexInvalid_refusesTheStart_namingItInvalid() throws SQLException {
-    start(true, "validate", WITH_THE_CLASS_INDEXES, false).close();
-    sql(
-        url, // what a failed CREATE INDEX CONCURRENTLY leaves behind
-        "update pg_index set indisvalid = false"
-            + " where indexrelid = cast('ix_outbox_priority_since' as regclass)");
-
-    Throwable failure =
-        catchThrowable(() -> start(false, "validate", WITH_THE_CLASS_INDEXES, true).close());
-
-    assertThat(failure).as("the start is refused").isNotNull();
-    assertThat(libraryError(failure))
-        .as("the library's error is in the cause chain")
-        .isNotNull()
-        .hasMessageContaining("missing: []")
-        .hasMessageContaining("invalid: [ix_outbox_priority_since]")
-        .hasMessageContaining(OutboxSchemaCheck.PRIORITY_CHANGELOG);
-  }
-
-  /**
-   * The changeset is its own cure for an invalid index: run again (as a deployment does after it
-   * marked the changeset to run again) it drops the index and builds it, and the start goes on.
-   */
-  @Test
-  void anInvalidIndex_isDroppedAndBuiltAgain_byTheChangesetsOwnStatements() throws Exception {
-    start(true, "validate", WITH_THE_CLASS_INDEXES, false).close();
-    sql(
-        url,
-        "update pg_index set indisvalid = false"
-            + " where indexrelid = cast('ix_outbox_priority_since' as regclass)");
-    String changelog;
-    try (var in =
-        getClass().getClassLoader().getResourceAsStream(OutboxSchemaCheck.PRIORITY_CHANGELOG)) {
-      changelog = new String(in.readAllBytes(), StandardCharsets.UTF_8);
-    }
-    List<String> statements =
-        Arrays.stream(changelog.split(";\\s*\\n"))
-            .map(each -> each.replaceAll("(?m)^--.*$", "").strip())
-            .filter(each -> each.contains("ix_outbox_priority_since"))
-            .toList();
-    assertThat(statements).as("the index's drop, build and comment").hasSize(3);
-
-    sql(url, statements.toArray(String[]::new));
-
-    try (ConfigurableApplicationContext context =
-        start(false, "validate", WITH_THE_CLASS_INDEXES, true)) {
-      assertThat(context.isRunning()).isTrue();
-    }
-  }
-
-  /**
-   * An index of the right name with another definition - a service that built it by hand and
-   * mistyped: the start goes on, since no order and no row depends on it, and ONE line names that
-   * index, what it is and what the changelog builds.
-   */
-  @Test
-  void theClassesOn_anIndexOfAnotherDefinition_starts_andNamesItInOneWarning() throws Exception {
-    start(true, "validate", WITH_THE_CLASS_INDEXES, false).close();
-    sql(
-        url,
-        "drop index ix_outbox_priority_unkeyed",
-        "create index ix_outbox_priority_unkeyed on outbox (id) where ordering_key is null");
-
-    List<String> warnings = warningsOfAStartWithTheClasses();
-
-    assertThat(warnings).hasSize(1);
-    assertThat(warnings.get(0))
-        .contains("ix_outbox_priority_unkeyed")
-        .contains("(id) WHERE (ordering_key IS NULL)")
-        .contains(OutboxSchemaCheck.PRIORITY_CHANGELOG)
-        .doesNotContain("ix_outbox_priority_keyed", "ix_outbox_priority_since");
-  }
-
-  /**
-   * The likely mistake of a hand: the claim index of changeset 008 says "open" with the same three
-   * columns in another order. The planner then proves nothing from the class claim's text, and the
-   * index is never read: the start names it.
-   */
-  @Test
-  void theClassesOn_anIndexThatSaysOpenInAnotherOrder_isNamedInOneWarning() throws Exception {
-    start(true, "validate", WITH_THE_CLASS_INDEXES, false).close();
-    sql(
-        url,
-        "drop index ix_outbox_priority_keyed",
-        "create index ix_outbox_priority_keyed on outbox ((case priority when 'HIGH' then 1 when"
-            + " 'LOW' then 3 else 2 end), ordering_key, id) include (priority) where lane ="
-            + " 'CONCURRENT' and ordering_key is not null and coalesce(relayed_on, cancelled_on,"
-            + " parked_on) is null");
-
-    List<String> warnings = warningsOfAStartWithTheClasses();
-
-    assertThat(warnings).hasSize(1);
-    assertThat(warnings.get(0))
-        .contains("ix_outbox_priority_keyed differs from the library's")
-        .contains("COALESCE(relayed_on, cancelled_on, parked_on)")
-        .contains("coalesce(parked_on, cancelled_on, relayed_on) is null");
-  }
-
-  /** The indexes the changelog builds are the ones the check expects: no word about them. */
-  @Test
-  void theClassesOn_theChangelogsOwnIndexes_startWithoutAWarning() {
-    start(true, "validate", WITH_THE_CLASS_INDEXES, false).close();
-
-    assertThat(warningsOfAStartWithTheClasses()).isEmpty();
-  }
-
-  private List<String> warningsOfAStartWithTheClasses() {
-    Logger logger = (Logger) LoggerFactory.getLogger(OutboxSchemaCheck.class);
-    ListAppender<ILoggingEvent> lines = new ListAppender<>();
-    lines.start();
-    try (HikariDataSource dataSource = new HikariDataSource()) {
-      dataSource.setJdbcUrl(url);
-      dataSource.setUsername(postgres.getUsername());
-      dataSource.setPassword(postgres.getPassword());
-      dataSource.setMaximumPoolSize(1);
-      logger.addAppender(lines);
-      OutboxSchemaCheck.check(dataSource, true);
-    } finally {
-      logger.detachAppender(lines);
-    }
-    return lines.list.stream()
-        .filter(line -> line.getLevel() == Level.WARN)
-        .map(ILoggingEvent::getFormattedMessage)
-        .toList();
   }
 }

@@ -3210,6 +3210,33 @@ class OutboxRelayWorkerTests {
     return delivered;
   }
 
+  /** The switch on, an index missing: the claim of 1.12.0 - over to the classes, and back. */
+  @Test
+  void withTheClassesOn_theirIndexesDecideAtEveryClaim_whichClaimRuns() {
+    theClassesOn();
+    AtomicBoolean stand = new AtomicBoolean();
+    worker.claimByClassWhile(stand::get);
+
+    relay();
+    verify(repository, never())
+        .claimByPriority(any(), anyInt(), any(), any(), any(), anyBoolean());
+    verify(repository, atLeastOnce()).claimConcurrent(any(), any(), anyInt());
+
+    clearInvocations(repository);
+    stand.set(true);
+    relay();
+    verify(repository, atLeastOnce())
+        .claimByPriority(any(), anyInt(), any(), any(), any(), anyBoolean());
+    verify(repository, never()).claimConcurrent(any(), any(), anyInt());
+
+    clearInvocations(repository);
+    stand.set(false);
+    relay();
+    verify(repository, never())
+        .claimByPriority(any(), anyInt(), any(), any(), any(), anyBoolean());
+    verify(repository, atLeastOnce()).claimConcurrent(any(), any(), anyInt());
+  }
+
   /** The switch off - the default: the claim of 1.12.0, and the class claim never runs. */
   @Test
   void withTheClassesOff_aRowsClassIsNotRead_andTheClassClaimNeverRuns() {

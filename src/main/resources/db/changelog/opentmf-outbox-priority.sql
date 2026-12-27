@@ -1,13 +1,14 @@
 --liquibase formatted sql
 
 --changeset opentmf-outbox:priority-001-claim-and-gauge-indexes runInTransaction:false
+--validCheckSum 9:e035439579463133b93adc1251f5a4ec
 --preconditions onFail:MARK_RAN onError:HALT onFailMessage:the four indexes of the priority classes are there already and valid - this changeset marked ran, they stay as they are.
 --precondition-sql-check expectedResult:0 SELECT CASE WHEN count(*) = 4 THEN 1 ELSE 0 END FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE i.indrelid = to_regclass('outbox') AND i.indisvalid AND c.relname IN ('ix_outbox_priority_keyed', 'ix_outbox_priority_unkeyed', 'ix_outbox_priority_since', 'ix_outbox_priority_parked')
 -- 1.13.0, OPT-IN: the indexes of the priority classes (opentmf.outbox.priority.enabled=true).
 -- A service that switches the classes on includes this file AFTER db/changelog/opentmf-outbox.sql
 -- (whose changeset 011 adds the priority column); a service that does not, never includes it and
--- pays for none of these indexes. With the switch on, the start is refused while one is missing
--- or invalid.
+-- pays for none of these indexes. With the switch on, the relay claims without the classes while
+-- one is missing or invalid.
 -- The classes are read on the CONCURRENT lane only, so every index here holds CONCURRENT rows
 -- only: a row of the ORDERED lane never enters one.
 -- The RANK of a row is (case priority when 'HIGH' then 1 when 'LOW' then 3 else 2 end): null and

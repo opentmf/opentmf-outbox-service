@@ -5,6 +5,9 @@ import static org.awaitility.Awaitility.await;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.Timer;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -12,6 +15,7 @@ import java.sql.Statement;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
@@ -602,6 +606,107 @@ class PriorityIT {
       }
       f.assertNone();
     }
+  }
+
+  /**
+   * P11: THE INDEXES COME AND GO UNDER LOAD. The switch is on and no index of the classes is there:
+   * the pod starts, and claims without the classes - the HIGH rows of the keys that sort last wait
+   * for the flood in front of them. Under a second flood the changelog's statements build the
+   * indexes: the pod goes over by itself and HIGH rows leave first. One index is dropped: it goes
+   * back, and HIGH rows wait again. No row is lost, sent twice or out of its key's order on the
+   * way. Late in the class, as P10: what it drops, no later scenario would build again.
+   */
+  @Test
+  @Order(Integer.MAX_VALUE - 1)
+  void p11_theIndexesBuiltAndDroppedUnderLoad_thePodGoesOverAndBack() throws IOException {
+    dropTheClassIndexes(); // an earlier scenario's
+    try (Scenario s =
+        Scenario.start(
+            "P11-over-and-back", 0, CLASSES, slots(2), "opentmf.outbox.metrics-refresh=1s")) {
+      s.startPod("pod-migrate").close(); // the library's own schema, no index of the classes
+      Receiver.script("inv:p11/", Script.concurrent().latency(Duration.ofMillis(20)));
+      Scenario.insertConcurrent("inv:p11/a-low-", 4_000, 1, "LOW", true);
+      Pod pod = s.startPod("pod-a");
+      await().atMost(Duration.ofSeconds(30)).until(() -> missingIndexes(pod) == 4);
+      Waits.deafly(Duration.ofSeconds(2));
+      long sentWaiting = Scenario.count("relayed_on is not null");
+
+      for (String statement : changelogStatements()) {
+        Scenario.sql(statement);
+      }
+      await().atMost(Duration.ofSeconds(30)).until(() -> missingIndexes(pod) == 0);
+      Instant over = Instant.now();
+      Scenario.insertConcurrent("inv:p11/z-over-", 5, 1, "HIGH", true);
+      await()
+          .atMost(Duration.ofSeconds(60))
+          .until(
+              () ->
+                  Scenario.count("relayed_on is null and destination like 'inv:p11/z-over-%'")
+                      == 0);
+
+      Scenario.sql("drop index ix_outbox_priority_unkeyed");
+      await().atMost(Duration.ofSeconds(30)).until(() -> missingIndexes(pod) == 1);
+      long leftWhenBack = Scenario.count("relayed_on is null");
+      Instant back = Instant.now();
+      Scenario.insertConcurrent("inv:p11/z-back-", 5, 1, "HIGH", true);
+      Findings f = s.finish(END, Expect.strict());
+
+      long passedOver = lowRowsSentBefore("inv:p11/z-over-", over);
+      long passedBack = lowRowsSentBefore("inv:p11/z-back-", back);
+      f.figure(
+          "%d rows sent without the indexes; LOW rows sent before the last HIGH one: %d with them"
+                  .formatted(sentWaiting, passedOver)
+              + ", %d of %d after one was dropped".formatted(passedBack, leftWhenBack));
+      System.out.println("INVARIANTS: P11 " + String.join("; ", f.figures));
+      if (sentWaiting == 0) {
+        f.add("P11", "nothing was sent while the indexes were missing");
+      }
+      if (leftWhenBack < 1_000) {
+        f.add("P11", "too little of the flood was left: the cell proved nothing");
+      }
+      if (passedOver > 400) {
+        f.add("P11", passedOver + " LOW rows went before HIGH ones with the indexes there");
+      }
+      if (passedBack < leftWhenBack / 2) {
+        f.add("P11", "HIGH rows still went first with an index dropped");
+      }
+      f.assertNone();
+    }
+  }
+
+  /** The LOW rows whose send started after {@code since} and before the last of these rows'. */
+  private static long lowRowsSentBefore(String destinations, Instant since) {
+    List<Delivery> sends = firstSends();
+    Instant last =
+        sends.stream()
+            .filter(d -> d.destination().startsWith(destinations))
+            .map(Delivery::start)
+            .max(Comparator.naturalOrder())
+            .orElseThrow();
+    return sends.stream()
+        .filter(d -> d.destination().startsWith("inv:p11/a-low-"))
+        .filter(d -> d.start().isAfter(since) && d.start().isBefore(last))
+        .count();
+  }
+
+  /** The opt-in changelog's statements, as a service that builds the indexes itself runs them. */
+  private static List<String> changelogStatements() throws IOException {
+    try (InputStream in =
+        PriorityIT.class.getResourceAsStream("/db/changelog/opentmf-outbox-priority.sql")) {
+      return Arrays.stream(
+              new String(in.readAllBytes(), StandardCharsets.UTF_8)
+                  .replaceAll("(?m)^--.*$", "")
+                  .split(";\\s*\\n"))
+          .map(String::strip)
+          .filter(each -> !each.isEmpty())
+          .toList();
+    }
+  }
+
+  private static double missingIndexes(Pod pod) {
+    Gauge gauge =
+        pod.registry().find("opentmf.outbox.indexes.missing").tag("feature", "priority").gauge();
+    return gauge == null ? Double.NaN : gauge.value();
   }
 
   private static double gauge(Pod pod, String name, String priority) {
