@@ -1180,9 +1180,9 @@ What the limit costs, and where it ends:
   slow failures are what took the slots - and it is less throughput for that receiver than up
   to 1.12.0. A receiver that mostly answers is not touched. Measured (two pods of eight
   slots, the invariants suite's F6): a receiver failing one request in ten after 2 s was not
-  held - its rows waited 22 ms at the median, 212 ms at p99; through 45 s in which it failed
+  held - its rows waited 25 ms at the median, 330 ms at p99; through 45 s in which it failed
   every request after 5 s both pods held it to one slot, and the rows of a healthy receiver
-  beside it never waited longer than 4.6 s; when it answered again, the 1,501 rows appended
+  beside it never waited longer than 4.7 s; when it answered again, the 1,501 rows appended
   for it up to then were all relayed 7 s later, and the limit was gone.
 - **A receiver that is slow and answers is not limited.** Only failures count: a receiver
   that takes seconds for its 2xx holds its slots as before - raise `max-in-flight`, or give it
@@ -1234,10 +1234,10 @@ What the limit costs, and where it ends:
   classes on), and the sweep adds none.
   Measured (F6, on a machine busy with other work): with 2,000 rows due for a receiver
   failing after 11 s, the rows of a healthy receiver appended beside them at 20 a second
-  waited 107 ms at the median and 6.4 s at most - the first sends, before the limit - none
+  waited 116 ms at the median and 5.3 s at most - the first sends, before the limit - none
   past the bound of 11 s; after the first 20 s the slow receiver held two of the sixteen
-  slots. With a receiver that never answered (a read timeout of 6.5 s): 129 ms at the median,
-  4.4 s at most. The longest wait varies from run to run with the instant the slow sends begin.
+  slots. With a receiver that never answered (a read timeout of 6.5 s): 178 ms at the median,
+  1.3 s at most. The longest wait varies from run to run with the instant the slow sends begin.
 - **The CONCURRENT lane only.** An ORDERED row is sent in `id` order by the lane's one
   thread, as before; a receiver that hangs there holds that lane for its sends, as before.
 - `concurrent.slow-receiver.after-failures: 0` switches the limit off: the lane of 1.12.0.
@@ -2395,10 +2395,12 @@ Accepted survivors, each reviewed:
 | `OutboxRelayWorker` | removed `setSendingSince(null)` on the detached mirror, the cancelled release and the failure booking | Equivalent: every claim's stamp clears the column, and a lapse is counted only on a row that carries a lease AND the mark - every booking clears the lease |
 | `OutboxRelayWorker.book` / `giveBackStranded` | removed `addSuppressed`; the released count | Forensics- and log-only |
 | `OutboxRelay.start` / `stop`, `OutboxRelayWorker.send` | removed the send heartbeat's wiring (`onBeat`, `start`, `stop`, `started`, `finished`) | The heartbeat's own tests use it directly; the wiring is the invariants suite's (B1, B4, K1 assert renewals, the bound and the give-back) - PIT runs unit tests only |
+| `OutboxRelay.start` | removed `passQueued.set(false)` / `orderedDue.set(true)` of a second start | Bounded by the first sweep, which claims both lanes whatever the two flags say; only a restart's first nudges are at stake |
+| `OutboxRelay.stop` / `relayThreadAlive` | removed the wait for the grace; the join's end computed backwards; the negated "still running" check and the relay thread's name in it | Shutdown timing and log-only: the leases of a send cut short lapse, and the row is redelivered |
 | `OutboxRelayWorker.renew` | a lapsed ORDERED row's `return true` → `false` | Harmless: the booking then renews the NEXT row one turn early - nothing is sent out of turn, and the lapsed row is still counted, never sent |
 | `OutboxSendHeartbeat.finished` | removed `unlock` | Equivalent: a finished row leaves the sending set and is never locked by the heartbeat again |
 | `OutboxHttpClients` | the Jetty and Reactor branches (no coverage); the clients' read timeouts; `present` → false | Neither client is on the unit-test classpath, by design; Apache's (picked here since 1.12.0) and the JDK's connect timeouts are the stalled-connect cells of `OutboxHttpClientsTests`, their read timeouts the suite's F4 on both clients |
-| `OutboxSlowReceivers` (1.13.0) | `succeeded` / `endUnlessHeardSince` returning true; `failed`'s `failures > 0` boundary | Log-only: the return value decides the WARN line and a recount of the gauge, which counts the same receivers again |
+| `OutboxSlowReceivers` (1.13.0) | `succeeded` / `failedFast` / `widened` / `endUnlessHeardSince` returning true; `failed`'s `failures > 0` boundary | Log-only: the return value decides the WARN line and a recount of the gauge, which counts the same receivers again. `widened` also starts a limited receiver's run of slow failures over, which nothing reads before the limit ends, and its end starts the run over too |
 | `OutboxSlowReceivers` (1.13.0) | `heardSince` / `endUnlessHeardSince` `>` vs `>=`; `forgetTheSilent` `<=` vs `<` | Equivalent: the two differ only when a receiver was heard of at the very nanosecond the silence ends, or with exactly 1,000 receivers kept |
 
 `NO_COVERAGE` entries (the Kafka publisher bean method, the lambda of the Kafka publisher's

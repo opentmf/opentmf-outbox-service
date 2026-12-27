@@ -3534,6 +3534,35 @@ class OutboxRelayWorkerTests {
     assertThat(leaving.left()).containsExactly(4L, 5L);
   }
 
+  /** A row behind the one that filled the room was not gone through: the claim does not name it. */
+  @ParameterizedTest(name = "classes={0}")
+  @ValueSource(booleans = {false, true})
+  void aClaimThatFilledItsRoom_doesNotNameTheRowsItDidNotGoThrough(boolean classes) {
+    if (classes) {
+      theClassesOn();
+    }
+    theSlowReceiverLimit(2);
+    hFails(true);
+    to(1L, "h/1");
+    to(2L, "h/2");
+    relay();
+    assertThat(receiversLimited()).isEqualTo(1d);
+    to(3L, "h/3");
+    to(4L, "h/4");
+    to(5L, "h/5");
+    to(6L, "g/6"); // fills the room of two, with row 3
+    OutboxEvent behind = to(7L, "g/7");
+    OutboxEvent leftBehind = to(8L, "h/8");
+
+    OutboxRelayWorker.Batch batch = worker.relayBatch(false);
+    idle(lane, 2);
+
+    assertThat(batch.concurrent()).isEqualTo(2);
+    assertThat(untouched(behind)).isTrue();
+    assertThat(untouched(leftBehind)).isTrue();
+    assertThat(batch.left()).containsExactly(4L, 5L);
+  }
+
   /**
    * While the limited receiver's one row holds its slot no other row of it is taken, whatever
    * the room; once the slot is free, the next one is - one, not two.

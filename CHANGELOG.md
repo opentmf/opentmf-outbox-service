@@ -79,8 +79,8 @@ next one tries again.
   all of them; the CONCURRENT lane only.
   **Measured** (the invariants suite's F6, the two cases that were red and switched off since
   they were written): 2,000 rows due for a receiver failing after 11 s - the rows of a healthy
-  receiver beside them waited 107 ms at the median and 6.4 s at most, none past the bound of
-  11 s, the slow receiver holding two of sixteen slots after the first 20 s; 129 ms and 4.4 s
+  receiver beside them waited 116 ms at the median and 5.3 s at most, none past the bound of
+  11 s, the slow receiver holding two of sixteen slots after the first 20 s; 178 ms and 1.3 s
   with a receiver that never answered. A receiver failing one request in ten was not held.
 
 - **Six meters by priority class,** only with the classes on: `opentmf.outbox.priority.pending`,
