@@ -70,9 +70,17 @@ class OpsIT {
               .filter(id -> !Receiver.sending().containsKey(id))
               .findFirst()
               .orElseThrow();
-      boolean claimedWhenInspected =
-          Scenario.count("id = " + waiting + " and claimed_until > now()") == 1;
-      boolean waitingInFlight = ops.inspect(waiting).inFlight();
+      // The relay may give the row back between two reads: judge an inspect only when the row's
+      // lease read the same before and after it.
+      String lease;
+      boolean waitingInFlight;
+      int reads = 0;
+      do {
+        lease = leaseOf(waiting);
+        waitingInFlight = ops.inspect(waiting).inFlight();
+        reads++;
+      } while (!lease.equals(leaseOf(waiting)) && reads < 100);
+      boolean claimedWhenInspected = lease.startsWith("live");
       Receiver.release();
       Findings f = s.finish(Duration.ofSeconds(60), Expect.strict());
       f.figure(
@@ -99,6 +107,14 @@ class OpsIT {
       }
       f.assertNone();
     }
+  }
+
+  /** Whether the row's lease is live, and its end: one text, equal while nobody touches it. */
+  private static String leaseOf(long id) {
+    return Scenario.sql1(
+        "select case when claimed_until > now() then 'live ' else 'none ' end"
+            + " || coalesce(claimed_until::text, '') from outbox where id = "
+            + id);
   }
 
   private static long total(OutboxMaintenanceService ops, OutboxStateFilter state) {
