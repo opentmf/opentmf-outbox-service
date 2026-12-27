@@ -10,6 +10,12 @@ import jakarta.validation.constraints.Null;
 import jakarta.validation.constraints.Positive;
 import jakarta.validation.constraints.PositiveOrZero;
 import java.time.Duration;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.regex.Pattern;
 import lombok.Getter;
 import lombok.Setter;
 import org.springframework.boot.context.properties.ConfigurationProperties;
@@ -134,6 +140,25 @@ public class OutboxProperties {
   /** The priority classes of the CONCURRENT lane ({@code opentmf.outbox.priority.*}, 1.13.0). */
   @Valid private final Priority priority = new Priority();
 
+  private static final Pattern NAME = Pattern.compile("[a-z][a-z0-9-]{0,39}");
+
+  /** The length of the column {@code aggregate_type}. */
+  private static final int MAX_KIND_LENGTH = 64;
+
+  /** The most names {@code opentmf.outbox.names} may hold: each is a set of meter series. */
+  public static final int MAX_NAMES = 20;
+
+  /** The name of every row whose {@code aggregateType} no name lists; not usable as a name. */
+  public static final String OTHER_NAME = "other";
+
+  /**
+   * The names the waiting rows are measured by (1.13.0): each name with the {@code aggregateType}s
+   * that count under it, compared exactly; every other row counts under {@value #OTHER_NAME}.
+   * Measuring only - no name changes which row leaves next. Empty (the default) = no meter and no
+   * query by name.
+   */
+  @NotNull private Map<String, List<String>> names = new LinkedHashMap<>();
+
   /**
    * The longest a CONCURRENT send of the library's default lease runs before it is presumed hung:
    * the larger of {@code lease} and {@code send-timeout} - the send heartbeat renews no further.
@@ -176,6 +201,52 @@ public class OutboxProperties {
     return bound
         .minus(httpConnectTimeout())
         .minus(margin.compareTo(Duration.ofSeconds(1)) >= 0 ? margin : Duration.ofSeconds(1));
+  }
+
+  /**
+   * The names are a small fixed list: null when it holds the rules, else the first problem found,
+   * which the boot failure shows as the rejected value.
+   */
+  @Null(message = "opentmf.outbox.names must be a short list of names, each with its own kinds")
+  public String getNamesProblem() {
+    if (names == null) {
+      return null; // left to its own constraint
+    }
+    if (names.size() > MAX_NAMES) {
+      return "%d names, %d at most".formatted(names.size(), MAX_NAMES);
+    }
+    Set<String> listed = new HashSet<>();
+    for (Map.Entry<String, List<String>> entry : names.entrySet()) {
+      String problem = nameProblem(entry.getKey(), entry.getValue(), listed);
+      if (problem != null) {
+        return problem;
+      }
+    }
+    return null;
+  }
+
+  private static String nameProblem(String name, List<String> kinds, Set<String> listed) {
+    if (!NAME.matcher(name).matches() || OTHER_NAME.equals(name)) {
+      return ("name '%s' is not usable: a lower-case letter, then lower-case letters, digits and"
+              + " '-', 40 characters at most, and not '%s'")
+          .formatted(name, OTHER_NAME);
+    }
+    if (kinds == null || kinds.isEmpty()) {
+      return "name '%s' lists no kind".formatted(name);
+    }
+    for (String kind : kinds) {
+      if (kind == null || kind.isBlank()) {
+        return "name '%s' lists a blank kind".formatted(name);
+      }
+      if (kind.length() > MAX_KIND_LENGTH) {
+        return "name '%s' lists a kind longer than %d characters, which no row can have: %s"
+            .formatted(name, MAX_KIND_LENGTH, kind);
+      }
+      if (!listed.add(kind)) {
+        return "kind '%s' is listed twice: a row counts under one name".formatted(kind);
+      }
+    }
+    return null;
   }
 
   /** The plain HTTP client's connect timeout must be positive. */

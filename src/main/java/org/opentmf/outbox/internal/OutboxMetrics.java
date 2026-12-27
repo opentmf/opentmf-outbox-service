@@ -137,6 +137,9 @@ class OutboxMetrics implements SmartLifecycle {
   /** Whether the classes are switched on: their meters exist, and a refresh reads them too. */
   private volatile boolean byClass;
 
+  /** The meters by name, read after the gauges above; null without names. */
+  private volatile OutboxNameMetrics byName;
+
   private final MeterRegistry registry;
   private final OutboxEventRepository repository;
   private final Duration refreshEvery;
@@ -242,6 +245,11 @@ class OutboxMetrics implements SmartLifecycle {
       relayedOfClass(priority);
       waitOfClass(priority);
     }
+  }
+
+  /** Has every refresh read the figures by name too, after its own ({@code names}, 1.13.0). */
+  void byName(OutboxNameMetrics names) {
+    this.byName = names;
   }
 
   private Counter relayedOfClass(OutboxPriority priority) {
@@ -358,9 +366,18 @@ class OutboxMetrics implements SmartLifecycle {
    * both lanes in one statement and each with a 5 s
    * query timeout, so a database that does not answer becomes a FAILED refresh rather than a
    * stuck one. A failure leaves NaN (no value) until the next refresh succeeds, never reaches a
-   * scrape, and lets {@code metrics-age} keep growing.
+   * scrape, and lets {@code metrics-age} keep growing. The figures by name are read after these,
+   * whatever became of them, and fail alone.
    */
   void refresh() {
+    refreshLanesAndClasses();
+    OutboxNameMetrics names = byName;
+    if (names != null) {
+      names.refresh();
+    }
+  }
+
+  private void refreshLanesAndClasses() {
     try {
       LaneCounts parked = repository.countParked();
       LaneCounts openNotParked = repository.countOpenNotParked();
