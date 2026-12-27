@@ -1178,10 +1178,10 @@ What the limit costs, and where it ends:
   slow failures are what took the slots - and it is less throughput for that receiver than up
   to 1.12.0. A receiver that mostly answers is not touched. Measured (two pods of eight
   slots, the invariants suite's F6): a receiver failing one request in ten after 2 s was not
-  held - its rows waited 12 ms at the median, 92 ms at p99; through 45 s in which it failed
+  held - its rows waited 22 ms at the median, 212 ms at p99; through 45 s in which it failed
   every request after 5 s both pods held it to one slot, and the rows of a healthy receiver
-  beside it never waited longer than 4.5 s; when it answered again, the 1,501 rows appended
-  for it up to then were all relayed 12 s later, and the limit was gone.
+  beside it never waited longer than 4.6 s; when it answered again, the 1,501 rows appended
+  for it up to then were all relayed 7 s later, and the limit was gone.
 - **A receiver that is slow and answers is not limited.** Only failures count: a receiver
   that takes seconds for its 2xx holds its slots as before - raise `max-in-flight`, or give it
   a publisher and a lane of its own.
@@ -1212,11 +1212,12 @@ What the limit costs, and where it ends:
   1,000 rows a claim is for the memory: the rows are loaded with their payloads. Its price: in
   a room of 100, the default `batch-size`, a backlog of one kind is read past at 500 rows a
   claim, not at 1,000.
-  Measured (F6): with 2,000 rows due for a receiver failing after 11 s,
-  the rows of a healthy receiver appended beside them at 20 a second waited 88 ms at the
-  median and 9.0 s at most - the first sends, before the limit - none past the bound of 11 s;
-  after the first 20 s the slow receiver held two of the sixteen slots. With a receiver that
-  never answered (a read timeout of 6.5 s): 81 ms at the median, 4.7 s at most.
+  Measured (F6, on a machine busy with other work): with 2,000 rows due for a receiver
+  failing after 11 s, the rows of a healthy receiver appended beside them at 20 a second
+  waited 107 ms at the median and 6.4 s at most - the first sends, before the limit - none
+  past the bound of 11 s; after the first 20 s the slow receiver held two of the sixteen
+  slots. With a receiver that never answered (a read timeout of 6.5 s): 129 ms at the median,
+  4.4 s at most. The longest wait varies from run to run with the instant the slow sends begin.
 - **The CONCURRENT lane only.** An ORDERED row is sent in `id` order by the lane's one
   thread, as before; a receiver that hangs there holds that lane for its sends, as before.
 - `concurrent.slow-receiver.after-failures: 0` switches the limit off: the lane of 1.12.0.
@@ -1336,9 +1337,10 @@ indexes' on purpose, and with another one the index is never read. One WARN per
 index says that it differs from the library's, what was found and what the
 changelog builds. It compares the columns in order, uniqueness and the
 condition's parts - the lane, the null tests, the order in the `coalesce` - not
-the class expression; it is proven on PostgreSQL 18.1. To have the library build
-them again, drop the four indexes and, if the changeset was marked ran, its
-record too - then the next start with the changelog included runs it:
+the class expression; a condition with a part more than the library's is not
+noticed. It is proven on PostgreSQL 18.1. To have the library build them again,
+drop the four indexes and, if the changeset was marked ran, its record too -
+then the next start with the changelog included runs it:
 
 ```sql
 delete from databasechangelog
@@ -2379,9 +2381,9 @@ Accepted survivors, each reviewed:
 | `OutboxSlowReceivers` (1.13.0) | `succeeded` / `endUnlessHeardSince` returning true; `failed`'s `failures > 0` boundary | Log-only: the return value decides the WARN line and a recount of the gauge, which counts the same receivers again |
 | `OutboxSlowReceivers` (1.13.0) | `heardSince` / `endUnlessHeardSince` `>` vs `>=`; `forgetTheSilent` `<=` vs `<` | Equivalent: the two differ only when a receiver was heard of at the very nanosecond the silence ends, or with exactly 1,000 receivers kept |
 
-`NO_COVERAGE` entries (the Kafka publisher bean method) are exercised by the
-Testcontainers ITs, which the posture deliberately keeps out of PIT (unit tests
-only) - so is the whole of `OutboxSchemaCheck`, whose every refusal
+`NO_COVERAGE` entries (the Kafka publisher bean method, the lambda of the Kafka publisher's
+transactional send) are exercised by the Testcontainers ITs, which the posture deliberately
+keeps out of PIT (unit tests only) - so is the whole of `OutboxSchemaCheck`, whose every refusal
 `OutboxSchemaCheckIT` asserts against a real database; the other auto-configuration bean methods are covered by
 `KafkaLessStartupTests` since 1.2.1, and the ops controller's mutants are all
 killed by `OutboxOpsRoutingTests` since 1.7.0.
