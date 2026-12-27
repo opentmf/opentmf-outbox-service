@@ -2,6 +2,7 @@ package org.opentmf.outbox.internal;
 
 import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.MeterRegistry;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.EnumMap;
@@ -32,8 +33,11 @@ import org.opentmf.outbox.internal.OutboxEventRepository.TableIndex;
  *
  * <p>With no feature switched on there is no look, no statement and no gauge.
  *
- * <p>An index of the right name and of another shape - built by hand, mistyped - does not make its
- * feature wait: no order and no row depends on it, only a statement's cost. One warning names it.
+ * <p>An index of the right name and of another shape - built by hand, mistyped - is named in one
+ * warning. The priority classes run all the same: no order and no row depends on it, only a
+ * claim's cost, and a comparison that proved wrong on another version of PostgreSQL must not
+ * switch them off. The count by name waits: over another shape it would read the whole table, on
+ * every pod at every refresh, up to its time limit and for no figure.
  */
 @Slf4j
 class OutboxOptInIndexes {
@@ -79,6 +83,7 @@ class OutboxOptInIndexes {
         "may read the whole backlog",
         "the relay claims without the classes and the gauges by class read NaN",
         "db/changelog/opentmf-outbox-priority.sql",
+        false,
         priorityShapes()),
     /** The count of the waiting rows by name. */
     NAMES(
@@ -87,12 +92,13 @@ class OutboxOptInIndexes {
         "may read the whole table",
         "the gauges by name read NaN",
         "db/changelog/opentmf-outbox-names.sql",
+        true,
         Map.of(
             "ix_outbox_names",
             new Shape(
-                "aggregate_type, parked_on, next_attempt_on, release_at, created_on, lane,"
-                    + " priority",
-                7,
+                "aggregate_type, parked_on, next_attempt_on, claimed_until, release_at,"
+                    + " created_on, lane, priority",
+                8,
                 List.of("coalesce(cancelled_on, relayed_on) is null"))));
 
     private final String switchedOn;
@@ -100,6 +106,7 @@ class OutboxOptInIndexes {
     private final String cost;
     private final String meanwhile;
     private final String changelog;
+    private final boolean waitsForTheShape;
     private final Map<String, Shape> shapes;
 
     Feature(
@@ -108,21 +115,23 @@ class OutboxOptInIndexes {
         String cost,
         String meanwhile,
         String changelog,
+        boolean waitsForTheShape,
         Map<String, Shape> shapes) {
       this.switchedOn = switchedOn;
       this.reader = reader;
       this.cost = cost;
       this.meanwhile = meanwhile;
       this.changelog = changelog;
+      this.waitsForTheShape = waitsForTheShape;
       this.shapes = shapes;
     }
   }
 
   /** What the last look found of a feature's indexes. */
-  private record Found(List<String> missing, List<String> invalid) {
+  private record Found(List<String> missing, List<String> invalid, List<String> otherShape) {
 
     int count() {
-      return missing.size() + invalid.size();
+      return missing.size() + invalid.size() + otherShape.size();
     }
   }
 
@@ -144,7 +153,7 @@ class OutboxOptInIndexes {
       Gauge.builder(MISSING, this, indexes -> indexes.missing(feature))
           .tag(TAG_FEATURE, feature.name().toLowerCase(Locale.ROOT))
           .description(
-              "Indexes missing or invalid of a feature that is switched on - it waits above 0")
+              "Indexes a feature that is switched on waits for, missing or invalid - 0 = it runs")
           .register(registry);
     }
   }
@@ -154,7 +163,7 @@ class OutboxOptInIndexes {
     return last == null ? Double.NaN : last.count();
   }
 
-  /** Whether the feature may run: switched on, and all of its indexes there and valid. */
+  /** Whether the feature may run: switched on, and nothing left to wait for. */
   boolean stand(Feature feature) {
     if (!switchedOn.contains(feature)) {
       return false;
@@ -172,52 +181,60 @@ class OutboxOptInIndexes {
       return;
     }
     looked = true; // once is enough for the relay: a failed look is repeated by the next refresh
-    Map<String, TableIndex> indexes;
     try {
-      indexes =
+      Map<String, TableIndex> indexes =
           repository.findIndexes().stream()
               .collect(Collectors.toMap(TableIndex::getName, Function.identity()));
-    } catch (RuntimeException ex) {
+      for (Feature feature : switchedOn) {
+        take(feature, indexes);
+      }
+    } catch (RuntimeException ex) { // nothing may leave: it would end the refresher for good
       log.warn("Outbox opt-in indexes not looked at - what the last look found stays", ex);
-      return;
-    }
-    for (Feature feature : switchedOn) {
-      take(feature, indexes);
     }
   }
 
   private void take(Feature feature, Map<String, TableIndex> indexes) {
-    Set<String> expected = feature.shapes.keySet();
-    Found now =
-        new Found(
-            expected.stream().filter(name -> !indexes.containsKey(name)).toList(),
-            expected.stream()
-                .filter(name -> indexes.containsKey(name) && !indexes.get(name).getValid())
-                .toList());
+    List<String> missing = new ArrayList<>();
+    List<String> invalid = new ArrayList<>();
+    List<String> otherShape = new ArrayList<>();
+    feature.shapes.forEach(
+        (name, shape) -> {
+          TableIndex index = indexes.get(name);
+          if (index == null) {
+            missing.add(name);
+          } else if (!index.getValid()) {
+            invalid.add(name);
+          } else if (feature.waitsForTheShape && !shape.fits(index)) {
+            otherShape.add(name);
+          }
+        });
+    Found now = new Found(missing, invalid, otherShape);
     if (now.equals(found.put(feature, now))) {
       return; // nothing new to say
     }
     if (now.count() > 0) {
       log.warn(
-          "{}, and the outbox table lacks an index {} reads - missing: {}, invalid: {}. Until it"
-              + " stands, {}; this pod looks again at every opentmf.outbox.metrics-refresh and"
-              + " goes over by itself. {} builds it (an invalid index is one whose build failed:"
-              + " drop it and build it again).",
+          "{}, and the outbox table lacks an index {} reads - missing: {}, invalid: {}, of another"
+              + " shape: {}. Until it stands, {}; this pod looks again at every"
+              + " opentmf.outbox.metrics-refresh and goes over by itself. {} builds it. An invalid"
+              + " index is still being built, or its build failed: only when"
+              + " pg_stat_progress_create_index shows no build, drop it and build it again.",
           feature.switchedOn,
           feature.reader,
           now.missing(),
           now.invalid(),
+          now.otherShape(),
           feature.meanwhile,
           feature.changelog);
-      return;
+    } else {
+      log.info("{}, and its indexes stand: {} runs", feature.switchedOn, feature.reader);
     }
-    log.info("{}, and its indexes stand: {} runs", feature.switchedOn, feature.reader);
     feature.shapes.forEach((name, shape) -> warnOfAnotherShape(feature, name, indexes.get(name)));
   }
 
   private static void warnOfAnotherShape(Feature feature, String name, TableIndex index) {
     Shape shape = feature.shapes.get(name);
-    if (!shape.fits(index)) {
+    if (index != null && index.getValid() && !shape.fits(index)) {
       log.warn(
           "Outbox index {} differs from the library's, and {} {}. Found: {}. {} builds: columns {}"
               + " (the first {} are the key), not unique, only the rows where {}. Drop it and"
@@ -225,7 +242,8 @@ class OutboxOptInIndexes {
           name,
           feature.reader,
           feature.cost,
-          index.getDefinition().replaceAll("\\s+", " "), // PostgreSQL breaks a CASE over lines
+          // one line of it; null for an index dropped during the look
+          String.valueOf(index.getDefinition()).replaceAll("\\s+", " "),
           feature.changelog,
           shape.columns(),
           shape.keys(),

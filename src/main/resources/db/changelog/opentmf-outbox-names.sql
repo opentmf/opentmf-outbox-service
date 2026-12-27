@@ -19,7 +19,7 @@
 -- it. A service that may not build it at a start runs the create statement below itself, outside
 -- a transaction, while it runs; this changeset is then marked ran.
 drop index concurrently if exists ix_outbox_names;
-create index concurrently ix_outbox_names on outbox (aggregate_type, parked_on, next_attempt_on, release_at, created_on, lane, priority) where coalesce(cancelled_on, relayed_on) is null;
+create index concurrently ix_outbox_names on outbox (aggregate_type, parked_on, next_attempt_on, claimed_until, release_at, created_on, lane, priority) where coalesce(cancelled_on, relayed_on) is null;
 
 comment on index ix_outbox_names is 'Count by name (1.13.0, opt-in): the open rows of both lanes by aggregate_type, with every column the gauges by name read.';
 --rollback drop index concurrently if exists ix_outbox_names;

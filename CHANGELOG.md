@@ -101,8 +101,8 @@ next one tries again.
   start. The figures are read after the gauges by lane and fail alone.
   **To switch on,** include the new opt-in changelog `db/changelog/opentmf-outbox-names.sql` after
   the library's own - one partial index over the open rows, built `CONCURRENTLY` - and set the
-  names; while the index is missing or invalid the meters read NaN and nothing is read. A
-  service without names has no index, no statement and no meter. The index holds the rows of BOTH
+  names; while the index is missing, invalid or of another shape the meters read NaN and nothing
+  is read. A service without names has no index, no statement and no meter. The index holds the rows of BOTH
   lanes: ORDERED rows pay for it too. README "Waiting rows by name" has the steps, a way to build
   the index while the service runs, and the cost as measured: 100,000 open rows in a table of
   12 GB were counted in about 60 ms, 1,000,000 in about half a second; right after a fifth of the
@@ -112,7 +112,7 @@ next one tries again.
 - **A missing opt-in index never refuses a start.** With the priority classes or the names
   switched on, each pod looks for their indexes at its start and at every `metrics-refresh`; the
   feature waits while one is missing or invalid, and goes over - or back - by itself, without a
-  restart. One WARN says what is missing, and the new gauge `opentmf.outbox.indexes.missing`, by
+  restart. A WARN says what is missing, once for each change, and the new gauge `opentmf.outbox.indexes.missing`, by
   `feature` (`priority`, `names`), counts it: 0 when the feature runs. With neither switched on
   there is no look, no statement and no gauge. README "The indexes of an opt-in" also has the
   steps for a service that builds them from its own code.

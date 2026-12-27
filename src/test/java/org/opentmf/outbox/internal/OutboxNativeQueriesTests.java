@@ -65,7 +65,7 @@ class OutboxNativeQueriesTests {
    * By method, as Spring Data reads them: the MERGED {@link Query}, which a {@code @NativeQuery}
    * carries too - a look for the annotation itself passes over those.
    */
-  private static Map<String, String> nativeQueries() {
+  static Map<String, String> nativeQueries() {
     Map<String, String> natives = new TreeMap<>();
     for (Method each : OutboxEventRepository.class.getDeclaredMethods()) {
       Query query = AnnotatedElementUtils.findMergedAnnotation(each, Query.class);

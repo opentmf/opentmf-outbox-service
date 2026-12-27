@@ -5,6 +5,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.ResultSet;
@@ -13,10 +15,16 @@ import java.sql.Statement;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
+import liquibase.Liquibase;
 import liquibase.command.CommandScope;
+import liquibase.database.jvm.JdbcConnection;
+import liquibase.resource.ClassLoaderResourceAccessor;
+import liquibase.resource.DirectoryResourceAccessor;
+import liquibase.resource.ResourceAccessor;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.api.io.TempDir;
 import org.opentmf.outbox.OutboxTestApplication;
 import org.springframework.boot.WebApplicationType;
 import org.springframework.boot.builder.SpringApplicationBuilder;
@@ -251,10 +259,11 @@ class OutboxOptInIndexesIT {
   }
 
   /**
-   * An index of the right name with another definition - built by hand and mistyped: the feature
-   * runs, since no order and no row depends on it, and ONE line names it, what was found and what
-   * the changelog builds. The likely mistake is the order of the columns in the coalesce: the
-   * planner proves nothing from another one, and the index is never read.
+   * An index of the right name with another definition - built by hand and mistyped: ONE line names
+   * it, what was found and what the changelog builds. The classes run, since no order and no row
+   * depends on it; the count by name waits, since it would read the whole table. The likely mistake
+   * is the order of the columns in the coalesce: the planner proves nothing from another one, and
+   * the index is never read.
    */
   @Test
   void anIndexOfAnotherShape_isNamedInOneWarning(CapturedOutput output) throws Exception {
@@ -274,8 +283,13 @@ class OutboxOptInIndexesIT {
     try (ConfigurableApplicationContext context = start(CLASSES_ON, A_NAME)) {
       refresh(context);
       assertThat(missing(context, "priority")).isZero();
+      assertThat(pendingNormal(context)).isZero();
+      assertThat(missing(context, "names")).isEqualTo(1);
+      assertThat(dueOther(context)).isNaN();
     }
 
+    assertThat(lines(output, "WARN", "invalid: [], of another shape: [ix_outbox_names]"))
+        .hasSize(1);
     assertThat(lines(output, "WARN", "differs from the library's")).hasSize(2);
     assertThat(lines(output, "WARN", "Outbox index ix_outbox_priority_keyed differs"))
         .singleElement()
@@ -314,6 +328,46 @@ class OutboxOptInIndexesIT {
                 "select indisvalid from pg_index"
                     + " where indexrelid = cast('ix_outbox_names' as regclass)"))
         .isEqualTo("t");
+  }
+
+  /**
+   * A database that ran the changelog of the classes in its earlier text - one sentence of its
+   * comment said otherwise, so its checksum is another one - goes on, and builds nothing again.
+   */
+  @Test
+  void theEarlierTextOfTheClassesChangelog_isAccepted(@TempDir Path directory) throws Exception {
+    String now;
+    try (var in = getClass().getClassLoader().getResourceAsStream(PRIORITY)) {
+      now = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+    }
+    String earlier =
+        now.replaceFirst("--validCheckSum .*\n", "")
+            .replace(
+                "the relay claims without the classes while\n-- one is missing or invalid.",
+                "the start is refused while one is missing\n-- or invalid.");
+    Path file = directory.resolve(PRIORITY);
+    Files.createDirectories(file.getParent());
+    Files.writeString(file, earlier);
+    String checksum = "select md5sum from databasechangelog where id like 'priority-001%'";
+
+    try (var resources = new DirectoryResourceAccessor(directory)) {
+      update(resources);
+    }
+    assertThat(text(checksum)).isEqualTo("9:e035439579463133b93adc1251f5a4ec");
+    String built = text("select cast(cast('ix_outbox_priority_keyed' as regclass) as oid)");
+    try (var resources = new ClassLoaderResourceAccessor()) {
+      update(resources);
+    }
+
+    assertThat(text("select cast(cast('ix_outbox_priority_keyed' as regclass) as oid)"))
+        .isEqualTo(built);
+  }
+
+  private void update(ResourceAccessor resources) throws Exception {
+    try (Connection connection =
+        DriverManager.getConnection(url, postgres.getUsername(), postgres.getPassword())) {
+      new Liquibase(PRIORITY, resources, new JdbcConnection(connection)).update("");
+    }
   }
 
   private static String invalid(String index) {

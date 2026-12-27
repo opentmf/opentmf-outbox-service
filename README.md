@@ -836,7 +836,7 @@ each gauge by class, each over a class index.
 | `opentmf.outbox.priority.relay-lag` | gauge by `priority` | Seconds the class's oldest pending CONCURRENT row that is NOT parked has been deliverable (1.13.0, classes on) - **the starvation signal**: it grows while a class is not served. Unlike `relay-lag` by lane it leaves parked rows out, so a parked row never reads as a class that waits |
 | `opentmf.outbox.priority.relayed` | counter by `priority` | CONCURRENT rows of the class relayed (1.13.0, classes on) - the shares as they were served: `rate()` of one class over the sum |
 | `opentmf.outbox.priority.wait` | timer by `priority` | From the instant a CONCURRENT row became deliverable (its hold's end, if later) to the start of the send that relayed it, for rows relayed at their FIRST attempt (1.13.0, classes on) - what the class bought; a row that was sent before is left out, its wait is its backoff's |
-| `opentmf.outbox.indexes.missing` | gauge by `feature` | Indexes missing or invalid of a feature that is switched on, `priority` or `names` (1.13.0): 0 when the feature runs, above 0 while it waits - worth an alert; NaN before the first look has succeeded. Absent for a feature that is off |
+| `opentmf.outbox.indexes.missing` | gauge by `feature` | Indexes a feature that is switched on, `priority` or `names`, waits for - missing or invalid; for `names` also of another shape (1.13.0): 0 when the feature runs, above 0 while it waits - worth an alert; NaN before the first look has succeeded. Absent for a feature that is off |
 | `opentmf.outbox.name.due` | gauge by `name` | Rows of the name's kinds, both lanes, that are deliverable now and not parked - a row being sent included until it is booked (1.13.0, names given) |
 | `opentmf.outbox.name.held` | gauge by `name` | Rows not deliverable yet and not parked: their hold (`releaseAt`) or their backoff has not passed (1.13.0, names given) |
 | `opentmf.outbox.name.parked` | gauge by `name` | Rows parked (1.13.0, names given) |
@@ -1518,7 +1518,8 @@ opentmf:
 - **What is counted.** Every open row once, on both lanes, under the name that
   lists its `aggregateType`: as `due`, `held` (its hold or its backoff has not
   passed) or `parked`; and how long the oldest due row has waited
-  (`relay-lag`). A row whose kind no name lists counts under `other`, so the
+  (`relay-lag`). A row being sent is `due` until it is booked, so a receiver
+  that hangs shows in both. A row whose kind no name lists counts under `other`, so the
   names together are always the whole. Rows written before the upgrade are
   counted too: nothing is stored on a row. The meters are in "Metrics",
   `opentmf.outbox.name.*`; the ones by lane keep their names, tags and values.
@@ -1534,8 +1535,10 @@ opentmf:
 - **It fails alone.** The figures are read after the gauges by lane, on their
   schedule (`metrics-refresh`), each statement under a time limit of 5 seconds.
   A reading that fails or runs into the limit leaves these meters NaN until the
-  next one succeeds, writes a WARN line, and touches no other gauge. A scrape
-  never reads the database.
+  next one succeeds, writes a WARN line, and changes no other gauge's value. It
+  can make them older: all are read by one thread, so a slow count delays the
+  next refresh of every gauge (`metrics-age` shows it). A scrape never reads the
+  database.
 
 **Switching on takes two steps:**
 
@@ -1564,13 +1567,14 @@ statement yourself, while the service runs and outside a transaction, and
 include the changelog at a later start:
 
 ```sql
-create index concurrently ix_outbox_names on outbox (aggregate_type, parked_on, next_attempt_on, release_at, created_on, lane, priority) where coalesce(cancelled_on, relayed_on) is null;
+create index concurrently ix_outbox_names on outbox (aggregate_type, parked_on, next_attempt_on, claimed_until, release_at, created_on, lane, priority) where coalesce(cancelled_on, relayed_on) is null;
 ```
 
 Over a valid index of this name the changelog is marked ran and builds nothing.
 A build that fails leaves an INVALID index: `drop index concurrently` it and run
 the statement again. Copy it exactly: PostgreSQL matches the condition by its
-text, and an index that differs is never read - one WARN names it.
+text, and over an index that differs the count would read the whole table. So an
+index of another shape is not used: the meters stay NaN and one WARN names it.
 
 **What it costs - measured** on PostgreSQL 18.1 with 1 GB of memory, its default
 settings and rows of about 1 kB. The table was eleven times the memory; the open
@@ -1612,14 +1616,19 @@ one; it waits:
 - **The pod looks** at its start and again at every `metrics-refresh`: one small
   query of the catalogue, and only while one of the two is switched on.
 - **While an index is missing or invalid,** the relay claims with the statements
-  it uses without the classes, and what would read the index reads NaN. One WARN
-  names the missing and the invalid ones and the changelog.
+  it uses without the classes, and what would read the index reads NaN. A WARN
+  names the missing and the invalid ones and the changelog, once for each change:
+  four indexes built one after the other can say it several times. An index that
+  is still being built is invalid too.
+- **An index of the right name and another shape** is named in a WARN as well.
+  The priority classes run all the same - a claim may cost more, nothing else -
+  while the count by name waits for the right one.
 - **Once all of them stand,** the pod goes over by itself, without a restart, and
   says so in one INFO line. It goes back the same way when one is dropped. Pods
   that have gone over and pods that have not work on one table: a key's order
   does not depend on it.
 - **`opentmf.outbox.indexes.missing`,** tagged by `feature` (`priority`,
-  `names`), counts the indexes missing or invalid: 0 when the feature runs, NaN
+  `names`), counts the indexes it waits for: 0 when the feature runs, NaN
   before the first look has succeeded. It exists only for a feature that is
   switched on, and is worth an alert: a feature that waits for long is one
   somebody believes to be on.
@@ -1640,8 +1649,10 @@ its own:
    the concurrent build waits for every older snapshot, and the two wait for each
    other;
 3. for each index, look at `pg_index.indisvalid`: valid - leave it; there and
-   invalid - `drop index concurrently`; then run the changelog's `create`
-   statement, copied exactly;
+   invalid - it is still being built, by a migration or a person, or its build
+   failed: while `pg_stat_progress_create_index` has a row for the table, leave
+   and try again later, else `drop index concurrently`; then run the changelog's
+   `create` statement, copied exactly;
 4. `select pg_advisory_unlock(<the number>)` on the same connection, and close
    it. The connection must keep its session: not through a pooler in transaction
    mode.

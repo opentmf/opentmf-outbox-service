@@ -11,6 +11,7 @@ import static org.mockito.Mockito.when;
 
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -43,7 +44,7 @@ class OutboxOptInIndexesTests {
     when(index.getName()).thenReturn("ix_outbox_names");
     when(index.getValid()).thenReturn(valid);
     when(index.getColumns()).thenReturn(columns);
-    when(index.getKeys()).thenReturn(7);
+    when(index.getKeys()).thenReturn(8);
     when(index.getCondition()).thenReturn("(COALESCE(cancelled_on, relayed_on) IS NULL)");
     when(index.getDefinition()).thenReturn("CREATE INDEX\n  as found");
     return index;
@@ -52,7 +53,8 @@ class OutboxOptInIndexesTests {
   private static TableIndex namesIndex(boolean valid) {
     return namesIndex(
         valid,
-        "aggregate_type, parked_on, next_attempt_on, release_at, created_on, lane, priority");
+        "aggregate_type, parked_on, next_attempt_on, claimed_until, release_at, created_on, lane,"
+            + " priority");
   }
 
   private double missing(String feature) {
@@ -148,7 +150,7 @@ class OutboxOptInIndexesTests {
   }
 
   @Test
-  void anotherShape_runs_andIsNamedOnce(CapturedOutput output) {
+  void theNamesWaitForTheRightShape_andAnotherOneIsNamedOnce(CapturedOutput output) {
     TableIndex index = namesIndex(true, "aggregate_type");
     when(repository.findIndexes()).thenReturn(List.of(index));
     OutboxOptInIndexes indexes = with(Feature.NAMES);
@@ -156,10 +158,48 @@ class OutboxOptInIndexesTests {
     indexes.look();
     indexes.look();
 
-    assertThat(indexes.stand(Feature.NAMES)).isTrue();
+    assertThat(indexes.stand(Feature.NAMES)).isFalse();
+    assertThat(missing("names")).isEqualTo(1);
+    assertThat(count(output, "invalid: [], of another shape: [ix_outbox_names]")).isEqualTo(1);
     assertThat(count(output, "Outbox index ix_outbox_names differs from the library's"))
         .isEqualTo(1);
     assertThat(output).contains("CREATE INDEX as found");
+  }
+
+  /** Not proven on every PostgreSQL that the comparison is right: it never switches them off. */
+  @Test
+  void theClassesRun_overAnotherShape(CapturedOutput output) {
+    List<TableIndex> found = new ArrayList<>();
+    for (String name : List.of("keyed", "unkeyed", "since", "parked")) {
+      TableIndex index = mock(TableIndex.class);
+      when(index.getName()).thenReturn("ix_outbox_priority_" + name);
+      when(index.getValid()).thenReturn(true);
+      found.add(index); // no columns, no definition: dropped while it was looked at
+    }
+    when(repository.findIndexes()).thenReturn(found);
+    OutboxOptInIndexes indexes = with(Feature.PRIORITY);
+
+    indexes.look();
+
+    assertThat(indexes.stand(Feature.PRIORITY)).isTrue();
+    assertThat(missing("priority")).isZero();
+    assertThat(count(output, "differs from the library's")).isEqualTo(4);
+  }
+
+  /** A look that breaks on what it found: nothing leaves, or the refresher would end for good. */
+  @Test
+  void anAnswerThatCannotBeRead_leavesTheLastAnswer() {
+    TableIndex good = namesIndex(true);
+    TableIndex bad = mock(TableIndex.class);
+    when(bad.getName()).thenReturn("ix_outbox_names");
+    when(bad.getValid()).thenThrow(new IllegalStateException("cannot be read"));
+    when(repository.findIndexes()).thenReturn(List.of(good)).thenReturn(List.of(bad));
+    OutboxOptInIndexes indexes = with(Feature.NAMES);
+
+    indexes.look();
+    indexes.look();
+
+    assertThat(indexes.stand(Feature.NAMES)).isTrue();
   }
 
   @Test

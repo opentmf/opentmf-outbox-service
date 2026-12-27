@@ -1,6 +1,7 @@
 package org.opentmf.outbox.internal;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.awaitility.Awaitility.await;
 
 import com.sun.net.httpserver.HttpServer;
@@ -8,6 +9,7 @@ import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.net.InetSocketAddress;
 import java.time.Duration;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -22,6 +24,8 @@ import org.opentmf.outbox.OutboxWriter;
 import org.springframework.boot.WebApplicationType;
 import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.context.ConfigurableApplicationContext;
+import org.springframework.data.jpa.repository.query.DeclaredQuery;
+import org.springframework.data.jpa.repository.query.QueryEnhancerFactories;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
@@ -109,6 +113,37 @@ class OutboxBesideJSqlParserIT {
       context.getBean(OutboxMaintenanceService.class).pruneExpired();
     } finally {
       receiver.stop(0);
+    }
+  }
+
+  /**
+   * What Spring Data itself does with a native query where the library's exclusion is not in the
+   * context: its enhancer parses with complex parsing allowed, then reads the aliases and the
+   * projection. Not under a Turkish locale with 5.3: it refuses {@code returning} there.
+   */
+  @Test
+  void springDatasOwnEnhancer_readsEveryNativeQuery() {
+    Locale started = Locale.getDefault();
+    try {
+      List<String> locales =
+          System.getProperty("it.jsqlparser.version").startsWith("5.3")
+              ? List.of("en-US")
+              : List.of("en-US", "tr-TR");
+      for (String locale : locales) {
+        Locale.setDefault(Locale.forLanguageTag(locale));
+        OutboxNativeQueriesTests.nativeQueries()
+            .forEach(
+                (name, sql) ->
+                    assertThatCode(
+                            () ->
+                                QueryEnhancerFactories.jsqlparser()
+                                    .create(DeclaredQuery.nativeQuery(sql))
+                                    .detectAlias())
+                        .as("%s: %s", locale, name)
+                        .doesNotThrowAnyException());
+      }
+    } finally {
+      Locale.setDefault(started);
     }
   }
 
