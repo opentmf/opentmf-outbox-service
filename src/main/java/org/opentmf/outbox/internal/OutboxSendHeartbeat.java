@@ -243,6 +243,7 @@ class OutboxSendHeartbeat {
       return;
     }
     row.interrupted = true;
+    row.givenUp.run(); // before the interrupt: whether or not the send hears it
     log.warn(
         "Outbox row {} to {} - its send has run {} (its bound: the larger of its lease and"
             + " send-timeout); presumed hung: interrupted, its lease left to lapse - the next claim"

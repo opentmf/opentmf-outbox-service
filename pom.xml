@@ -7,13 +7,13 @@
   <parent>
     <groupId>org.springframework.boot</groupId>
     <artifactId>spring-boot-starter-parent</artifactId>
-    <version>4.2.0</version>
+    <version>4.2.1</version>
     <relativePath />
   </parent>
 
   <groupId>org.opentmf.util</groupId>
   <artifactId>opentmf-outbox-service</artifactId>
-  <version>1.12.1-SNAPSHOT</version>
+  <version>1.13.0-SNAPSHOT</version>
   <packaging>jar</packaging>
 
   <name>opentmf-outbox-service</name>
@@ -75,10 +75,14 @@
          spirit and a lockstep coupling in practice). Direct property pin. -->
     <tmf630-toolkit.version>3.6.0</tmf630-toolkit.version>
 
+    <!-- The release the invariants suite runs a pod of beside this build's (the invariants
+         profile copies its jar): the latest one released. -->
+    <previous-release.version>1.12.0</previous-release.version>
+
     <!-- Non-BOM-managed pins live here so versions:display-property-updates sees them. -->
     <archunit.version>1.5.1</archunit.version>
     <jacoco-maven-plugin.version>0.8.16</jacoco-maven-plugin.version>
-    <maven-enforcer-plugin.version>3.7.0</maven-enforcer-plugin.version>
+    <maven-enforcer-plugin.version>3.8.0</maven-enforcer-plugin.version>
 
     <!-- jakarta classifier needs the explicit version (shared with querydsl-apt). -->
     <querydsl.version>5.1.0</querydsl.version>
@@ -90,7 +94,7 @@
          the mutation profile sets no history and every run is a full run. The junit5
          plugin is 1.2.3 (1.2.1 crashes JDK 25 with "Coverage generation minion exited
          abnormally"). Quote both versions whenever the pin is. -->
-    <pitest.version>1.30.2</pitest.version>
+    <pitest.version>1.31.1</pitest.version>
     <pitest-junit5.version>1.2.3</pitest-junit5.version>
 
     <!-- Release machinery (donor: opentmf-db-lock-service). The Boot parent manages
@@ -442,8 +446,8 @@
                   <message>This library builds with JDK 17.x (its bytecode/API baseline). Use a 17 JDK.</message>
                 </requireJavaVersion>
                 <requireMavenVersion>
-                  <version>[3.9,3.10)</version>
-                  <message>This library builds with Maven 3.9.x.</message>
+                  <version>[3.10.2,3.11)</version>
+                  <message>This library builds with Maven 3.10.2 or a later 3.10.x.</message>
                 </requireMavenVersion>
                 <!-- Snapshot normalization off: .mvn/maven.config turns the resolver's snapshot
                      normalization off, so a resolved timestamped
@@ -477,6 +481,33 @@
       <id>invariants</id>
       <build>
         <plugins>
+          <!-- The previous release's jar, for the invariants' pod of the previous release (a
+               rolling upgrade: pods of both versions on the one table). Never on a class path
+               of the build itself - a child JVM of that one cell reads it. -->
+          <plugin>
+            <groupId>org.apache.maven.plugins</groupId>
+            <artifactId>maven-dependency-plugin</artifactId>
+            <executions>
+              <execution>
+                <id>previous-release-jar</id>
+                <phase>pre-integration-test</phase>
+                <goals>
+                  <goal>copy</goal>
+                </goals>
+                <configuration>
+                  <artifactItems>
+                    <artifactItem>
+                      <groupId>${project.groupId}</groupId>
+                      <artifactId>${project.artifactId}</artifactId>
+                      <version>${previous-release.version}</version>
+                    </artifactItem>
+                  </artifactItems>
+                  <outputDirectory>${project.build.directory}/previous-release</outputDirectory>
+                  <stripVersion>true</stripVersion>
+                </configuration>
+              </execution>
+            </executions>
+          </plugin>
           <plugin>
             <groupId>org.apache.maven.plugins</groupId>
             <artifactId>maven-failsafe-plugin</artifactId>
@@ -488,6 +519,9 @@
                   <goal>verify</goal>
                 </goals>
                 <configuration>
+                  <systemPropertyVariables>
+                    <it.previous-release-jar>${project.build.directory}/previous-release/${project.artifactId}.jar</it.previous-release-jar>
+                  </systemPropertyVariables>
                   <includes>
                     <include>org/opentmf/outboxinvariants/**/*IT.java</include>
                     <include>**/OutboxRelayThroughputIT.java</include>

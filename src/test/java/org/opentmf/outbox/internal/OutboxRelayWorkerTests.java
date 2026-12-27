@@ -4,11 +4,15 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.contains;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.longThat;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.atLeastOnce;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
@@ -37,6 +41,7 @@ import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -49,17 +54,22 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.opentmf.outbox.OutboxBooking;
 import org.opentmf.outbox.OutboxBooking.Outcome;
 import org.opentmf.outbox.OutboxEvent;
 import org.opentmf.outbox.OutboxFailureText;
 import org.opentmf.outbox.OutboxLeaseLapsedException;
+import org.opentmf.outbox.OutboxPriority;
 import org.opentmf.outbox.OutboxProperties;
 import org.opentmf.outbox.OutboxPublisher;
 import org.opentmf.outbox.OutboxPublisher.ExhaustionOutcome;
@@ -222,6 +232,27 @@ class OutboxRelayWorkerTests {
             inv ->
                 claimConcurrent(
                     inv.getArgument(0), "", inv.getArgument(1), inv.getArgument(2), false));
+    // the same claim while the pod leaves rows: the two kinds apart, each from its own cursor
+    when(repository.claimKeyedPastSkipped(any(), any(), anyInt()))
+        .thenAnswer(
+            inv ->
+                claimConcurrent(
+                    inv.getArgument(0), inv.getArgument(1), null, inv.getArgument(2), false));
+    when(repository.claimUnkeyedPastSkipped(any(), anyLong(), anyLong(), anyInt()))
+        .thenAnswer(
+            inv -> {
+              OffsetDateTime now = inv.getArgument(0);
+              long after = inv.getArgument(1);
+              long until = inv.getArgument(2);
+              int limit = inv.getArgument(3);
+              return pendingConcurrent().stream()
+                  .filter(e -> e.getOrderingKey() == null && claimable(e, now))
+                  .filter(e -> e.getId() > after && e.getId() <= until)
+                  .filter(e -> !lockedElsewhere.contains(e.getId()))
+                  .sorted(Comparator.comparing(OutboxEvent::getId))
+                  .limit(limit)
+                  .toList();
+            });
     when(repository.concurrentHeadKeys(any(), any(), anyInt()))
         .thenAnswer(
             inv ->
@@ -296,7 +327,7 @@ class OutboxRelayWorkerTests {
     String inner = literal.substring(1, literal.length() - 1);
     return inner.isEmpty()
         ? List.of()
-        : Stream.of(inner.substring(1, inner.length() - 1).split("\",\"")).toList();
+        : Stream.of(inner.substring(1, inner.length() - 1).split("\",\"", -1)).toList();
   }
 
   /** The ids of a PostgreSQL array literal such as {@code {7,12}}. */
@@ -3016,5 +3047,1315 @@ class OutboxRelayWorkerTests {
     assertThat(delivered).containsExactly(1L);
     assertThat(table.get(3L).getClaimedUntil()).isNull(); // released, due for the next claim
     assertThat(table.get(3L).getRelayedOn()).isNull();
+  }
+
+  // ------------------------------------------------------ the claim by priority class (1.13.0)
+
+  private static int rank(OutboxEvent row) {
+    if (row.getPriority() == OutboxPriority.HIGH) {
+      return OutboxPriorityTurns.HIGH;
+    }
+    return row.getPriority() == OutboxPriority.LOW
+        ? OutboxPriorityTurns.LOW
+        : OutboxPriorityTurns.NORMAL;
+  }
+
+  private OutboxEvent concurrent(long id, String key, OutboxPriority priority) {
+    OutboxEvent event = concurrent(id, key);
+    event.setPriority(priority);
+    return event;
+  }
+
+  /** One row {@link OutboxPriorityClaimSql#CLAIM} returns: its walk, its place, its key place. */
+  private record Candidate(OutboxEvent row, int walk, long pos, Integer keyPos) {}
+
+  /**
+   * {@link OutboxPriorityClaimSql#CLAIM} on the fake table: per class, the keys round-robin from
+   * the class's cursor - a key counts for the class of its most urgent due row, its head is its
+   * first due row whatever that row's class - and the class's due rows without a key; the rows
+   * reserved first, then the most urgent class; {@code limit} rows, less those locked elsewhere;
+   * while the pod leaves rows, heads and rows without a key in turns. One row without an outbox
+   * row when nothing was locked. No walk is stopped by its step bound here.
+   */
+  private List<Object[]> claimByPriority(
+      OffsetDateTime now,
+      int limit,
+      List<String> after,
+      List<Long> afterId,
+      List<Long> reserved,
+      boolean skipping) {
+    List<OutboxEvent> open = pendingConcurrent();
+    Set<String> inFlight =
+        open.stream()
+            .filter(
+                e ->
+                    e.getOrderingKey() != null
+                        && e.getClaimedUntil() != null
+                        && e.getClaimedUntil().isAfter(now))
+            .map(OutboxEvent::getOrderingKey)
+            .collect(Collectors.toSet());
+    List<String> keys =
+        open.stream()
+            .map(OutboxEvent::getOrderingKey)
+            .filter(Objects::nonNull)
+            .distinct()
+            .sorted()
+            .toList();
+    List<Candidate> candidates = new ArrayList<>();
+    for (int walk = OutboxPriorityTurns.HIGH; walk <= OutboxPriorityTurns.LOW; walk++) {
+      int own = walk;
+      List<String> ring = new ArrayList<>();
+      keys.stream().filter(k -> k.compareTo(after.get(own - 1)) > 0).forEach(ring::add);
+      keys.stream().filter(k -> k.compareTo(after.get(own - 1)) <= 0).forEach(ring::add);
+      List<long[]> merged = new ArrayList<>(); // sort value, id, key place (0 = no key)
+      long highest = 0;
+      int heads = 0;
+      for (String key : ring) {
+        List<OutboxEvent> due =
+            open.stream().filter(e -> key.equals(e.getOrderingKey()) && claimable(e, now)).toList();
+        boolean mine =
+            !due.isEmpty()
+                && due.stream().mapToInt(OutboxRelayWorkerTests::rank).min().orElseThrow() == own;
+        if (heads < limit && !inFlight.contains(key) && mine) {
+          heads++;
+          highest = Math.max(highest, due.get(0).getId());
+          merged.add(new long[] {skipping ? heads : highest, due.get(0).getId(), heads});
+        }
+      }
+      List<Long> unkeyed =
+          open.stream()
+              .filter(e -> e.getOrderingKey() == null && rank(e) == own && claimable(e, now))
+              .map(OutboxEvent::getId)
+              .sorted(
+                  Comparator.comparing((Long id) -> id > afterId.get(own - 1) ? 0 : 1)
+                      .thenComparing(Comparator.naturalOrder()))
+              .limit(limit)
+              .toList();
+      for (int i = 0; i < unkeyed.size(); i++) {
+        merged.add(new long[] {skipping ? i + 1 : unkeyed.get(i), unkeyed.get(i), 0});
+      }
+      merged.sort(
+          Comparator.<long[]>comparingLong(m -> m[0])
+              .thenComparingLong(m -> m[2] == 0 ? Long.MAX_VALUE : m[2]));
+      long pos = 0;
+      for (long[] each : merged) {
+        Integer keyPos = each[2] == 0 ? null : Integer.valueOf((int) each[2]);
+        candidates.add(new Candidate(table.get(each[1]), own, ++pos, keyPos));
+      }
+    }
+    List<Candidate> picked =
+        candidates.stream()
+            .sorted(
+                Comparator.comparing(
+                        (Candidate c) -> c.pos() <= reserved.get(c.walk() - 1) ? 0 : 1)
+                    .thenComparing(Candidate::walk)
+                    .thenComparing(Candidate::pos))
+            .limit(limit)
+            .toList();
+    Object[] reached = new Object[CLASS_CLAIM_COLUMNS];
+    picked.stream()
+        .sorted(Comparator.comparing(Candidate::pos))
+        .forEach(
+            c -> {
+              if (c.keyPos() == null) {
+                reached[9 + c.walk()] = c.row().getId();
+              } else {
+                reached[6 + c.walk()] = c.row().getOrderingKey();
+              }
+            });
+    List<Object[]> locked =
+        picked.stream()
+            .filter(c -> !lockedElsewhere.contains(c.row().getId()))
+            .map(
+                c -> {
+                  Object[] row = reached.clone();
+                  row[0] = c.row();
+                  row[1] = c.walk();
+                  row[2] = c.pos();
+                  row[3] = c.keyPos();
+                  return row;
+                })
+            .toList();
+    return locked.isEmpty() ? Collections.singletonList(reached) : locked;
+  }
+
+  /** The row, its walk, place and key place; then per class: until, key and id. */
+  private static final int CLASS_CLAIM_COLUMNS = 13;
+
+  /** The switch on, and the class claim answered from the fake table. */
+  private void theClassesOn() {
+    properties.getPriority().setEnabled(true);
+    when(repository.claimByPriority(any(), anyInt(), any(), any(), any(), anyBoolean()))
+        .thenAnswer(
+            inv ->
+                claimByPriority(
+                    inv.getArgument(0),
+                    inv.getArgument(1),
+                    keysOf(inv.getArgument(2)),
+                    idsOf(inv.getArgument(3)),
+                    idsOf(inv.getArgument(4)),
+                    inv.getArgument(5)));
+  }
+
+  /** The ids delivered, in the order their sends began. */
+  private List<Long> deliveredIds() {
+    List<Long> delivered = new CopyOnWriteArrayList<>();
+    doAnswer(
+            inv -> {
+              delivered.add(inv.<OutboxEvent>getArgument(0).getId());
+              return null;
+            })
+        .when(publisher)
+        .deliver(any());
+    return delivered;
+  }
+
+  /** The switch off - the default: the claim of 1.12.0, and the class claim never runs. */
+  @Test
+  void withTheClassesOff_aRowsClassIsNotRead_andTheClassClaimNeverRuns() {
+    concurrent(1L, "a", OutboxPriority.LOW);
+    concurrent(2L, "b", OutboxPriority.HIGH);
+    concurrent(3L, "c", OutboxPriority.HIGH);
+    List<Long> delivered = deliveredIds();
+
+    relay();
+
+    assertThat(delivered).containsExactlyInAnyOrder(1L, 2L); // by key, as ever: the LOW row first
+    verify(repository).claimConcurrent(any(), eq(""), eq(2));
+    verify(repository, never())
+        .claimByPriority(any(), anyInt(), any(), any(), any(), anyBoolean());
+  }
+
+  /** The switch on: HIGH keys first, then NORMAL, then LOW - and no statement without classes. */
+  @Test
+  void withTheClassesOn_theMostUrgentClassGoesFirst_andNoClaimWithoutClassesRuns() {
+    theClassesOn();
+    concurrent(1L, "a", OutboxPriority.LOW);
+    concurrent(2L, "b", OutboxPriority.LOW);
+    concurrent(3L, "c", null);
+    concurrent(4L, "d", OutboxPriority.HIGH);
+    concurrent(5L, "e", OutboxPriority.HIGH);
+    List<Long> delivered = deliveredIds();
+
+    relay();
+    assertThat(delivered).containsExactlyInAnyOrder(4L, 5L);
+    relay();
+    assertThat(delivered.subList(2, 4)).containsExactlyInAnyOrder(3L, 1L);
+    relay();
+    assertThat(delivered.subList(4, 5)).containsExactly(2L);
+
+    verify(repository)
+        .claimByPriority(
+            any(), eq(2), eq("{\"\",\"\",\"\"}"), eq("{0,0,0}"), eq("{0,0,0}"), eq(false));
+    verify(repository, never()).claimConcurrent(any(), any(), anyInt());
+    verify(repository, never()).claimConcurrentWrap(any(), any(), anyInt());
+    verify(repository, never()).concurrentHeadKeys(any(), any(), anyInt());
+  }
+
+  /**
+   * THE ORDER OF A KEY'S ROWS: key k holds a LOW row and behind it a HIGH one. The key is served
+   * in the urgent class's turn, and what leaves is its FIRST row, the LOW one - ahead of every
+   * NORMAL key that was there before. The HIGH row follows it, never passes it.
+   */
+  @Test
+  void anUrgentRowBringsTheRowsOfItsKeyBeforeIt_andNeverPassesThem() {
+    theClassesOn();
+    properties.getConcurrent().setKeyRun(1);
+    concurrent(1L, "a", null);
+    concurrent(2L, "b", null);
+    concurrent(3L, "c", null);
+    concurrent(4L, "k", OutboxPriority.LOW);
+    concurrent(5L, "k", OutboxPriority.HIGH);
+    List<Long> delivered = deliveredIds();
+
+    relay();
+    assertThat(delivered).containsExactlyInAnyOrder(4L, 1L); // k's first row, in HIGH's turn
+    relay();
+    assertThat(delivered.subList(2, 4)).containsExactlyInAnyOrder(5L, 2L); // then k's HIGH row
+
+    assertThat(delivered.indexOf(4L)).isLessThan(delivered.indexOf(5L));
+    assertThat(table.get(3L).getRelayedOn()).isNull(); // a NORMAL key still waits its turn
+  }
+
+  /**
+   * THE RESERVED SHARE under a standing flood of the urgent class: ten claims of two rows are
+   * twenty rows - four of them NORMAL (20 percent), two LOW (10 percent), the rest HIGH. With a
+   * room of two no share is a whole row of one claim: it is met over the claims.
+   */
+  @Test
+  void underAFloodOfTheUrgentClass_theLowerClassesGetTheirShares_overTheClaims() {
+    theClassesOn();
+    long id = 0;
+    for (int key = 0; key < 40; key++) {
+      concurrent(++id, "high-%02d".formatted(key), OutboxPriority.HIGH);
+    }
+    for (int key = 0; key < 10; key++) {
+      concurrent(++id, "normal-%02d".formatted(key), null);
+      concurrent(++id, "low-%02d".formatted(key), OutboxPriority.LOW);
+    }
+    List<Long> delivered = deliveredIds();
+
+    for (int claim = 1; claim <= 10; claim++) {
+      relay();
+    }
+
+    assertThat(delivered).hasSize(20);
+    Map<Integer, Long> byClass =
+        delivered.stream()
+            .collect(Collectors.groupingBy(row -> rank(table.get(row)), Collectors.counting()));
+    assertThat(byClass)
+        .containsEntry(OutboxPriorityTurns.NORMAL, 4L)
+        .containsEntry(OutboxPriorityTurns.LOW, 2L)
+        .containsEntry(OutboxPriorityTurns.HIGH, 14L);
+  }
+
+  /** Each class keeps its own cursor: its keys take turns whatever the other classes do. */
+  @Test
+  void eachClassWalksItsOwnKeys_fromItsOwnCursor() {
+    theClassesOn();
+    concurrent(1L, "a", OutboxPriority.HIGH);
+    concurrent(2L, "b", OutboxPriority.HIGH);
+    concurrent(3L, "c", OutboxPriority.HIGH);
+    concurrent(4L, "a", OutboxPriority.HIGH);
+    concurrent(5L, "m", OutboxPriority.LOW);
+    List<Long> delivered = deliveredIds();
+
+    relay(); // a, b - the HIGH cursor moves to b
+    relay(); // c, then round to a
+
+    assertThat(delivered.subList(0, 2)).containsExactlyInAnyOrder(1L, 2L);
+    assertThat(delivered.subList(2, 4)).containsExactlyInAnyOrder(3L, 4L);
+    verify(repository)
+        .claimByPriority(
+            any(), eq(2), eq("{\"b\",\"\",\"\"}"), any(), any(), eq(false));
+    relay(); // nothing HIGH is left: the LOW key, from the LOW class's own cursor
+    assertThat(delivered).hasSize(5).endsWith(5L);
+    verify(repository, never())
+        .claimByPriority(any(), anyInt(), contains("m"), any(), any(), anyBoolean());
+  }
+
+  /** A row another pod holds locked is not in the answer: nothing is leased for it, no harm. */
+  @Test
+  void aClassClaimShortOnLockedRows_leasesTheRest() {
+    theClassesOn();
+    OutboxEvent locked = concurrent(1L, "a", OutboxPriority.HIGH);
+    concurrent(2L, "b", OutboxPriority.HIGH);
+    lockedElsewhere.add(locked.getId());
+
+    assertThat(relay()).isEqualTo(1);
+
+    assertThat(table.get(2L).getRelayedOn()).isNotNull();
+    assertThat(table.get(1L).getRelayedOn()).isNull();
+  }
+
+  /**
+   * A walk stopped by its step bound with nothing found says how far it got: the claim took no
+   * row and is FULL all the same - the relay claims again at once - and the next claim walks on
+   * from there. A claim whose walks all ended is not full: the relay goes back to its own pace.
+   */
+  @Test
+  void aWalkStoppedByItsStepBound_makesTheClaimFull_andTheNextClaimWalksOnFromThere() {
+    properties.getPriority().setEnabled(true);
+    Object[] stoppedAtM = new Object[CLASS_CLAIM_COLUMNS];
+    stoppedAtM[6] = "m";
+    when(repository.claimByPriority(any(), anyInt(), any(), any(), any(), anyBoolean()))
+        .thenReturn(Collections.singletonList(stoppedAtM))
+        .thenReturn(Collections.singletonList(new Object[CLASS_CLAIM_COLUMNS]));
+
+    OutboxRelayWorker.Batch first = worker.relayBatch(false);
+    OutboxRelayWorker.Batch second = worker.relayBatch(false);
+
+    assertThat(first.concurrent()).isZero();
+    assertThat(first.concurrentFull()).isTrue();
+    assertThat(second.concurrentFull()).isFalse();
+    verify(repository)
+        .claimByPriority(
+            any(), anyInt(), eq("{\"\",\"\",\"m\"}"), any(), any(), anyBoolean());
+  }
+
+  /**
+   * While a transport is paused the class claim reads its skip window, as the claim without
+   * classes does: the paused transport's row is left - not leased, not attempted - and the row of
+   * another transport behind it is taken.
+   */
+  @Test
+  void whileATransportIsPaused_theClassClaimReadsItsSkipWindow_andLeavesThatTransportsRows() {
+    theClassesOn();
+    properties.getClaimPause().setAfterFailures(1);
+    properties.setBackoffBase(Duration.ofSeconds(30)); // no probe within this test
+    transportByDestination();
+    concurrent(1L, "a", OutboxPriority.HIGH).setDestination("kafka:topic");
+    doThrow(new RuntimeException("broker unreachable")).when(publisher).deliver(any());
+    relay(); // one failed send over kafka: paused
+    assertThat(claimsPaused("kafka")).isEqualTo(1d);
+
+    OutboxEvent left = concurrent(2L, "b", OutboxPriority.HIGH);
+    left.setDestination("kafka:topic");
+    OutboxEvent behind = concurrent(3L, "c", OutboxPriority.LOW);
+    doReturn(null).when(publisher).deliver(any());
+    worker.relayBatch(false);
+    idle(lane, 2);
+
+    assertThat(left.getAttempts()).isZero();
+    assertThat(left.getClaimedUntil()).isNull(); // not leased: due for any other pod
+    assertThat(behind.getRelayedOn()).isNotNull(); // the skip hid nothing behind it
+    verify(repository)
+        .claimByPriority(
+            any(),
+            eq(2 * OutboxRelayWorker.SKIP_WINDOW),
+            any(),
+            any(),
+            eq("{0,6,6}"), // a third of the window for each lower class
+            eq(true));
+  }
+
+  // ------------------------------------------------------------ the slow-receiver limit, 1.13.0
+
+  private static final RuntimeException LATE = new IllegalStateException("503 after a long wait");
+
+  /** The limit on, quick to reach in a test: slow is 10 ms, the lane's two slots its slots. */
+  private void theSlowReceiverLimit(int afterFailures) {
+    properties.getConcurrent().getSlowReceiver().setAfterFailures(afterFailures);
+    properties.getConcurrent().getSlowReceiver().setSlowerThan(Duration.ofMillis(10));
+    properties.getConcurrent().setMaxInFlight(2);
+    properties.setBackoffBase(Duration.ofMinutes(5)); // a failed row is not due again in a test
+    // a row's receiver is its destination up to the first slash: h/1 goes to h
+    doAnswer(
+            inv -> {
+              String destination = inv.<OutboxEvent>getArgument(0).getDestination();
+              int slash = destination.indexOf('/');
+              return slash < 0 ? null : destination.substring(0, slash);
+            })
+        .when(publisher)
+        .receiver(any());
+  }
+
+  /** Waits {@code millis} - a send that holds its slot that long. */
+  private static void hold(long millis) throws InterruptedException {
+    assertThat(new CountDownLatch(1).await(millis, TimeUnit.MILLISECONDS)).isFalse();
+  }
+
+  /** A CONCURRENT row of its own key to a destination. */
+  private OutboxEvent to(long id, String destination) {
+    OutboxEvent row = concurrent(id, "key-" + id);
+    row.setDestination(destination);
+    return row;
+  }
+
+  /**
+   * Sends to h fail - after holding their slot past {@code slower-than} when {@code slowly}, at
+   * once otherwise; every other send succeeds. Returns the ids sent, in order.
+   */
+  private List<Long> hFails(boolean slowly) {
+    List<Long> sent = new CopyOnWriteArrayList<>();
+    doAnswer(
+            inv -> {
+              OutboxEvent row = inv.getArgument(0);
+              sent.add(row.getId());
+              if (row.getDestination().startsWith("h/")) {
+                if (slowly) {
+                  hold(40);
+                }
+                throw LATE;
+              }
+              return null;
+            })
+        .when(publisher)
+        .deliver(any());
+    return sent;
+  }
+
+  private double receiversLimited() {
+    return registry.get(OutboxMetrics.RECEIVERS_LIMITED).gauge().value();
+  }
+
+  private static boolean untouched(OutboxEvent row) {
+    return row.getAttempts() == 0 && row.getClaimedUntil() == null && row.getLastError() == null;
+  }
+
+  /**
+   * Two sends to receiver h in a row fail only after holding their slots: h is limited to one
+   * slot of this pod. Of its next rows ONE is taken; the others are left - not leased, not
+   * attempted, due as before - and the row of another receiver behind them is taken in the same
+   * pass, from the skip window.
+   */
+  @Test
+  void aReceiverWhoseSendsFailSlowly_holdsOneSlot_andItsOtherRowsAreLeftDue() {
+    theSlowReceiverLimit(2);
+    List<Long> sent = hFails(true);
+    to(1L, "h/1");
+    to(2L, "h/2");
+    relay();
+    assertThat(receiversLimited()).isEqualTo(1d);
+
+    OutboxEvent taken = to(3L, "h/3");
+    OutboxEvent left = to(4L, "h/4");
+    OutboxEvent leftToo = to(5L, "h/5");
+    OutboxEvent other = to(6L, "g/6");
+    OutboxRelayWorker.Batch batch = worker.relayBatch(false);
+    idle(lane, 2);
+
+    assertThat(batch.concurrent()).isEqualTo(2);
+    assertThat(batch.concurrentFull()).isTrue(); // the room filled: the relay claims on
+    assertThat(sent).containsExactlyInAnyOrder(1L, 2L, 3L, 6L);
+    assertThat(taken.getAttempts()).isEqualTo(1);
+    assertThat(untouched(left)).isTrue();
+    assertThat(untouched(leftToo)).isTrue();
+    assertThat(other.getRelayedOn()).isNotNull();
+    verify(repository).claimKeyedPastSkipped(any(), any(), eq(2 * OutboxRelayWorker.SKIP_WINDOW));
+  }
+
+  /**
+   * What a claim read and left due it names, for the sweep to read on - and nothing on a pod that
+   * leaves nothing, whatever else it did not take: there a sweep never claims twice for it.
+   */
+  @ParameterizedTest(name = "classes={0}")
+  @ValueSource(booleans = {false, true})
+  void aClaimNamesTheRowsItLeft_andNoneWhileNothingIsLimitedOrPaused(boolean classes) {
+    if (classes) {
+      theClassesOn();
+    }
+    theSlowReceiverLimit(2);
+    hFails(true);
+    to(1L, "h/1");
+    to(2L, "h/2");
+    to(3L, "h/3");
+    OutboxRelayWorker.Batch healthy = worker.relayBatch(false); // its room is two: row 3 stays
+    idle(lane, 2);
+    assertThat(healthy.left()).isEmpty();
+    assertThat(receiversLimited()).isEqualTo(1d);
+    to(4L, "h/4");
+    to(5L, "h/5");
+
+    OutboxRelayWorker.Batch leaving = worker.relayBatch(false);
+    idle(lane, 2);
+
+    assertThat(leaving.concurrent()).isEqualTo(1);
+    assertThat(leaving.left()).containsExactly(4L, 5L);
+  }
+
+  /** A row behind the one that filled the room was not gone through: the claim does not name it. */
+  @ParameterizedTest(name = "classes={0}")
+  @ValueSource(booleans = {false, true})
+  void aClaimThatFilledItsRoom_doesNotNameTheRowsItDidNotGoThrough(boolean classes) {
+    if (classes) {
+      theClassesOn();
+    }
+    theSlowReceiverLimit(2);
+    hFails(true);
+    to(1L, "h/1");
+    to(2L, "h/2");
+    relay();
+    assertThat(receiversLimited()).isEqualTo(1d);
+    to(3L, "h/3");
+    to(4L, "h/4");
+    to(5L, "h/5");
+    to(6L, "g/6"); // fills the room of two, with row 3
+    OutboxEvent behind = to(7L, "g/7");
+    OutboxEvent leftBehind = to(8L, "h/8");
+
+    OutboxRelayWorker.Batch batch = worker.relayBatch(false);
+    idle(lane, 2);
+
+    assertThat(batch.concurrent()).isEqualTo(2);
+    assertThat(untouched(behind)).isTrue();
+    assertThat(untouched(leftBehind)).isTrue();
+    assertThat(batch.left()).containsExactly(4L, 5L);
+  }
+
+  /**
+   * While the limited receiver's one row holds its slot no other row of it is taken, whatever
+   * the room; once the slot is free, the next one is - one, not two.
+   */
+  @Test
+  void whileALimitedReceiversRowHoldsItsSlot_noOtherRowOfItIsTaken() throws Exception {
+    theSlowReceiverLimit(2);
+    hFails(true);
+    to(1L, "h/1");
+    to(2L, "h/2");
+    relay();
+    CountDownLatch answer = new CountDownLatch(1);
+    CountDownLatch sending = new CountDownLatch(1);
+    doAnswer(
+            inv -> {
+              sending.countDown();
+              answer.await(5, TimeUnit.SECONDS);
+              throw LATE;
+            })
+        .when(publisher)
+        .deliver(any());
+    OutboxEvent first = to(3L, "h/3");
+    OutboxEvent second = to(4L, "h/4");
+    OutboxEvent third = to(5L, "h/5");
+
+    assertThat(worker.relayBatch(false).concurrent()).isEqualTo(1);
+    assertThat(sending.await(5, TimeUnit.SECONDS)).isTrue();
+    OutboxRelayWorker.Batch whileHeld = worker.relayBatch(false);
+
+    assertThat(whileHeld.concurrent()).isZero();
+    assertThat(whileHeld.concurrentFull()).isFalse(); // a pass of left rows: no claim at once
+    assertThat(untouched(second)).isTrue();
+    assertThat(untouched(third)).isTrue();
+
+    hold(20); // the send held its slot past slower-than
+    answer.countDown();
+    idle(lane, 2);
+    assertThat(first.getAttempts()).isEqualTo(1);
+    assertThat(worker.relayBatch(false).concurrent()).isEqualTo(1);
+    idle(lane, 2);
+    assertThat(second.getAttempts() + third.getAttempts()).isEqualTo(1);
+  }
+
+  /**
+   * Every successful send doubles the slots a limited receiver may hold - one row, then two -
+   * and with the lane's four the limit is gone: the next claim is an ordinary one again.
+   */
+  @Test
+  void everySuccess_doublesTheLimitedReceiversSlots_untilTheLimitIsGone() {
+    OutboxConcurrentLane four = fast(new OutboxConcurrentLane(4, 4, false, Duration.ofSeconds(5)));
+    try {
+      OutboxRelayWorker onFour = workerOn(four);
+      theSlowReceiverLimit(2);
+      properties.getConcurrent().setMaxInFlight(4);
+      hFails(true);
+      to(1L, "h/1");
+      to(2L, "h/2");
+      onFour.relayBatch(false);
+      idle(four, 4);
+      List<Long> delivered = deliveredIds(); // h is limited now - and answers again
+      for (long id = 3; id <= 9; id++) {
+        to(id, "h/" + id);
+      }
+
+      // (the gauge is the first worker's in this fixture: the claims' own limits tell here)
+      assertThat(onFour.relayBatch(false).concurrent()).isEqualTo(1);
+      idle(four, 4);
+      assertThat(onFour.relayBatch(false).concurrent()).isEqualTo(2);
+      idle(four, 4);
+      assertThat(onFour.relayBatch(false).concurrent()).isEqualTo(4);
+      idle(four, 4);
+
+      assertThat(delivered).containsExactlyInAnyOrder(3L, 4L, 5L, 6L, 7L, 8L, 9L);
+      // the last claim is no skip window: the lane as before the limit
+      verify(repository, times(2))
+          .claimKeyedPastSkipped(any(), any(), eq(4 * OutboxRelayWorker.SKIP_WINDOW));
+      verify(repository, times(2)).claimConcurrent(any(), any(), eq(4));
+    } finally {
+      four.close();
+    }
+  }
+
+  /**
+   * A limited receiver that refuses at once from now on holds no slot any more: its limit ends, and
+   * its rows are claimed as many at a time as before - not one a claim, each with a skip window.
+   */
+  @Test
+  void aLimitedReceiverThatThenRefusesAtOnce_isLimitedNoMore() {
+    theSlowReceiverLimit(2);
+    hFails(true);
+    to(1L, "h/1");
+    to(2L, "h/2");
+    relay();
+    assertThat(receiversLimited()).isEqualTo(1d);
+
+    List<Long> sent = hFails(false);
+    to(3L, "h/3");
+    to(4L, "h/4");
+    to(5L, "h/5");
+    assertThat(relay()).isEqualTo(1); // the probe: refused at once, two slots again - all of them
+
+    assertThat(receiversLimited()).isZero();
+    assertThat(relay()).isEqualTo(2);
+    assertThat(sent).containsExactlyInAnyOrder(3L, 4L, 5L);
+    verify(repository).claimKeyedPastSkipped(any(), any(), anyInt()); // the probe's claim alone
+  }
+
+  /** A receiver that refuses at once holds no slot for long: it is never limited. */
+  @Test
+  void aReceiverThatRefusesAtOnce_isNeverLimited() {
+    theSlowReceiverLimit(2);
+    hFails(false);
+    for (long id = 1; id <= 6; id++) {
+      to(id, "h/" + id);
+    }
+
+    relay();
+    relay();
+    OutboxRelayWorker.Batch third = worker.relayBatch(false);
+    idle(lane, 2);
+
+    assertThat(third.concurrent()).isEqualTo(2);
+    assertThat(receiversLimited()).isZero();
+    verify(repository, never()).claimKeyedPastSkipped(any(), any(), anyInt());
+  }
+
+  /** {@code after-failures} 0: the publisher is not asked for a receiver, nothing is limited. */
+  @Test
+  void withTheLimitSwitchedOff_noReceiverIsAsked_andNothingIsLimited() {
+    theSlowReceiverLimit(0);
+    hFails(true);
+    for (long id = 1; id <= 6; id++) {
+      to(id, "h/" + id);
+    }
+
+    relay();
+    relay();
+    OutboxRelayWorker.Batch third = worker.relayBatch(false);
+    idle(lane, 2);
+
+    assertThat(third.concurrent()).isEqualTo(2);
+    assertThat(receiversLimited()).isZero();
+    verify(publisher, never()).receiver(any());
+  }
+
+  /** A publisher that names no receiver - the default - is never limited, as up to 1.12.0. */
+  @Test
+  void aPublisherThatNamesNoReceiver_isNeverLimited() {
+    theSlowReceiverLimit(2);
+    doReturn(null).when(publisher).receiver(any());
+    hFails(true);
+    for (long id = 1; id <= 6; id++) {
+      to(id, "h/" + id);
+    }
+
+    relay();
+    relay();
+
+    assertThat(worker.relayBatch(false).concurrent()).isEqualTo(2);
+    idle(lane, 2);
+    assertThat(receiversLimited()).isZero();
+  }
+
+  /** A publisher whose {@code receiver} throws: the claim goes on, its rows are not limited. */
+  @Test
+  void aPublisherWhoseReceiverThrows_isNotLimited_andTheClaimGoesOn() {
+    theSlowReceiverLimit(2);
+    doThrow(new IllegalStateException("no receiver for this row")).when(publisher).receiver(any());
+    hFails(true);
+    for (long id = 1; id <= 4; id++) {
+      to(id, "h/" + id);
+    }
+
+    relay();
+    OutboxRelayWorker.Batch second = worker.relayBatch(false);
+    idle(lane, 2);
+
+    assertThat(second.concurrent()).isEqualTo(2);
+    assertThat(receiversLimited()).isZero();
+    assertThat(table.values()).allMatch(row -> row.getAttempts() == 1);
+  }
+
+  /**
+   * Sends to h: rows {@code hung} never return, whatever interrupts them, until {@code letGo} -
+   * then they fail, slowly as they were; the others fail slowly until {@code healthy}, and succeed
+   * from then on.
+   */
+  private void hHangsFor(
+      Set<Long> hung, CountDownLatch started, CountDownLatch letGo, AtomicBoolean healthy) {
+    doAnswer(
+            inv -> {
+              long id = inv.<OutboxEvent>getArgument(0).getId();
+              if (hung.contains(id)) {
+                started.countDown();
+                awaitWhateverInterrupts(letGo);
+                throw LATE;
+              }
+              if (!healthy.get()) {
+                hold(40);
+                throw LATE;
+              }
+              return null;
+            })
+        .when(publisher)
+        .deliver(any());
+  }
+
+  /** A blocking call that does not hear an interrupt. */
+  private static void awaitWhateverInterrupts(CountDownLatch latch) {
+    while (latch.getCount() > 0) {
+      try {
+        latch.await();
+      } catch (InterruptedException ex) {
+        // not heard: the call goes on
+      }
+    }
+  }
+
+  /** The heartbeat's renewals on the fake table, each marking its send as under way. */
+  private void renewalsMarkTheirSends() {
+    when(repository.renewSending(any(), any(), any(), any()))
+        .thenAnswer(
+            inv -> {
+              List<Long> ids = idsOf(inv.getArgument(0));
+              List<String> renewed = keysOf(inv.getArgument(2));
+              for (int i = 0; i < ids.size(); i++) {
+                OutboxEvent row = table.get(ids.get(i));
+                row.setClaimedUntil(OffsetDateTime.parse(renewed.get(i)));
+                row.setNextAttemptOn(row.getClaimedUntil());
+                row.setSendingSince(OffsetDateTime.now(ZoneOffset.UTC));
+              }
+              return ids;
+            });
+  }
+
+  /**
+   * A send to a limited receiver that never returns, not even interrupted at its bound, holds the
+   * receiver's one slot no longer: its row's lapse is booked as a failed attempt, and the
+   * receiver's next row goes out - its success ends the limit. The slot itself stays lost to the
+   * pod, as ever.
+   */
+  @Test
+  void aSendOfALimitedReceiverThatNeverReturns_doesNotStopTheReceiver() throws Exception {
+    Duration bound = Duration.ofMillis(400);
+    OutboxSendHeartbeat heartbeat =
+        new OutboxSendHeartbeat(repository, tx, OutboxClock.system(), bound);
+    OutboxRelayWorker bounded = workerOn(lane, orderedLane, heartbeat);
+    renewalsMarkTheirSends();
+    theSlowReceiverLimit(2);
+    doReturn(bound).when(publisher).lease(any());
+    CountDownLatch started = new CountDownLatch(1);
+    CountDownLatch letGo = new CountDownLatch(1);
+    AtomicBoolean healthy = new AtomicBoolean();
+    hHangsFor(Set.of(3L), started, letGo, healthy);
+    heartbeat.start();
+    try {
+      to(1L, "h/1");
+      to(2L, "h/2");
+      bounded.relayBatch(false);
+      idle(lane, 2);
+      OutboxEvent hung = to(3L, "h/3");
+      bounded.relayBatch(false);
+      assertThat(started.await(5, TimeUnit.SECONDS)).isTrue();
+      healthy.set(true); // the receiver answers again; row 3's send does not return
+      OutboxEvent next = to(4L, "h/4");
+      assertThat(bounded.relayBatch(false).concurrent()).isZero(); // inside its bound: it holds
+
+      await()
+          .atMost(Duration.ofSeconds(5))
+          .pollInterval(Duration.ofMillis(50))
+          .untilAsserted(
+              () -> {
+                bounded.relayBatch(false);
+                assertThat(hung.getLastError()).contains("OutboxLeaseLapsedException");
+                assertThat(next.getRelayedOn()).isNotNull();
+              });
+      assertThat(hung.getAttempts()).isEqualTo(1);
+      assertThat(lane.available()).isEqualTo(1); // the thread that never returned keeps its slot
+    } finally {
+      letGo.countDown();
+      idle(lane, 2);
+      heartbeat.stop();
+    }
+  }
+
+  /**
+   * The send given up on returns after all, while a newer lease of the same row is being sent: what
+   * it held was let go at its bound, and the newer one goes on holding the receiver's one slot.
+   */
+  @Test
+  void theLateReturnOfAGivenUpSend_leavesTheRowsNewerLeaseItsSlot() throws Exception {
+    Duration bound = Duration.ofMillis(400);
+    OutboxSendHeartbeat heartbeat =
+        new OutboxSendHeartbeat(repository, tx, OutboxClock.system(), bound);
+    OutboxConcurrentLane three =
+        fast(new OutboxConcurrentLane(3, 3, false, Duration.ofSeconds(5)));
+    OutboxRelayWorker bounded = workerOn(three, orderedLane, heartbeat);
+    renewalsMarkTheirSends();
+    theSlowReceiverLimit(2);
+    doReturn(bound).when(publisher).lease(any());
+    CountDownLatch started = new CountDownLatch(1);
+    CountDownLatch letGo = new CountDownLatch(1);
+    hHangsFor(Set.of(3L), started, letGo, new AtomicBoolean());
+    CountDownLatch letTheNewerGo = new CountDownLatch(1);
+    heartbeat.start();
+    try {
+      to(1L, "h/1");
+      to(2L, "h/2");
+      bounded.relayBatch(false);
+      idle(three, 3);
+      OutboxEvent row = to(3L, "h/3");
+      bounded.relayBatch(false);
+      assertThat(started.await(5, TimeUnit.SECONDS)).isTrue();
+      await()
+          .atMost(Duration.ofSeconds(5))
+          .pollInterval(Duration.ofMillis(50))
+          .untilAsserted(
+              () -> {
+                bounded.relayBatch(false);
+                assertThat(row.getAttempts()).isEqualTo(1); // its lapse, booked
+              });
+      idle(three, 2);
+
+      doReturn(Duration.ofMinutes(1)).when(publisher).lease(any());
+      CountDownLatch startedAgain = new CountDownLatch(1);
+      hHangsFor(Set.of(3L), startedAgain, letTheNewerGo, new AtomicBoolean());
+      row.setNextAttemptOn(OffsetDateTime.now(ZoneOffset.UTC).minusSeconds(1)); // due again
+      assertThat(bounded.relayBatch(false).concurrent()).isEqualTo(1);
+      assertThat(startedAgain.await(5, TimeUnit.SECONDS)).isTrue();
+      letGo.countDown(); // the first send returns, its booking finds the lease gone
+      idle(three, 2);
+      OutboxEvent other = to(4L, "h/4");
+
+      assertThat(bounded.relayBatch(false).concurrent()).isZero();
+      assertThat(untouched(other)).isTrue();
+    } finally {
+      letGo.countDown();
+      letTheNewerGo.countDown();
+      idle(three, 3);
+      heartbeat.stop();
+      three.close();
+    }
+  }
+
+  /** The same with a key's run claimed before the limit: the rows behind the hung one let go too */
+  @Test
+  void aRunWhoseSendNeverReturns_doesNotStopItsLimitedReceiver() throws Exception {
+    Duration bound = Duration.ofMillis(400);
+    OutboxSendHeartbeat heartbeat =
+        new OutboxSendHeartbeat(repository, tx, OutboxClock.system(), bound);
+    runs();
+    OutboxRelayWorker bounded = workerOn(wide, orderedLane, heartbeat);
+    renewalsMarkTheirSends();
+    theSlowReceiverLimit(2);
+    doReturn(bound).when(publisher).lease(any());
+    CountDownLatch started = new CountDownLatch(1);
+    CountDownLatch letGo = new CountDownLatch(1);
+    AtomicBoolean healthy = new AtomicBoolean();
+    hHangsFor(Set.of(10L), started, letGo, healthy);
+    heartbeat.start();
+    try {
+      for (long id = 10; id <= 12; id++) {
+        concurrent(id, "k").setDestination("h/" + id);
+      }
+      assertThat(bounded.relayBatch(false).concurrent()).isEqualTo(3); // one run of three
+      assertThat(started.await(5, TimeUnit.SECONDS)).isTrue();
+      to(1L, "h/1");
+      to(2L, "h/2");
+      bounded.relayBatch(false);
+      idle(wide, 1);
+      healthy.set(true);
+      OutboxEvent next = to(4L, "h/4");
+      assertThat(bounded.relayBatch(false).concurrent()).isZero(); // limited, and the run holds
+
+      await()
+          .atMost(Duration.ofSeconds(5))
+          .pollInterval(Duration.ofMillis(50))
+          .untilAsserted(
+              () -> {
+                bounded.relayBatch(false);
+                assertThat(next.getRelayedOn()).isNotNull();
+              });
+    } finally {
+      letGo.countDown();
+      idle(wide, 2);
+      heartbeat.stop();
+    }
+  }
+
+  /**
+   * A key's run and the limit: a row to a limited receiver rides no run - the run ends before it
+   * - and a head to a limited receiver runs alone.
+   */
+  @Test
+  void aLimitedReceiversRow_ridesNoRun_andItsHeadRunsAlone() {
+    OutboxRelayWorker onWide = runs();
+    theSlowReceiverLimit(2);
+    hFails(true);
+    to(1L, "h/1");
+    to(2L, "h/2");
+    onWide.relayBatch(false);
+    idle(wide, 2); // two slow failures in a row: h is limited
+
+    OutboxEvent head = concurrent(10L, "k");
+    head.setDestination("g/10");
+    OutboxEvent behindToH = concurrent(11L, "k");
+    behindToH.setDestination("h/11");
+    OutboxEvent behindThat = concurrent(12L, "k");
+    behindThat.setDestination("g/12");
+    OutboxEvent headToH = concurrent(20L, "m");
+    headToH.setDestination("h/20");
+    OutboxEvent behindIt = concurrent(21L, "m");
+    behindIt.setDestination("g/21");
+    OutboxRelayWorker.Batch batch = onWide.relayBatch(false);
+    idle(wide, 2);
+
+    assertThat(batch.concurrent()).isEqualTo(2); // the two heads, no row behind either
+    assertThat(head.getRelayedOn()).isNotNull();
+    assertThat(headToH.getAttempts()).isEqualTo(1);
+    assertThat(untouched(behindToH)).isTrue();
+    assertThat(untouched(behindThat)).isTrue();
+    assertThat(untouched(behindIt)).isTrue();
+  }
+
+  /** The claim by priority class leaves a limited receiver's rows the same way. */
+  @Test
+  void withTheClassesOn_aLimitedReceiverHoldsOneSlotToo() {
+    theClassesOn();
+    theSlowReceiverLimit(2);
+    hFails(true);
+    to(1L, "h/1").setPriority(OutboxPriority.HIGH);
+    to(2L, "h/2").setPriority(OutboxPriority.HIGH);
+    relay();
+    assertThat(receiversLimited()).isEqualTo(1d);
+
+    OutboxEvent taken = to(3L, "h/3");
+    taken.setPriority(OutboxPriority.HIGH);
+    OutboxEvent left = to(4L, "h/4");
+    left.setPriority(OutboxPriority.HIGH);
+    OutboxEvent other = to(5L, "g/5");
+    other.setPriority(OutboxPriority.LOW);
+    OutboxRelayWorker.Batch batch = worker.relayBatch(false);
+    idle(lane, 2);
+
+    assertThat(batch.concurrent()).isEqualTo(2);
+    assertThat(taken.getAttempts()).isEqualTo(1);
+    assertThat(untouched(left)).isTrue();
+    assertThat(other.getRelayedOn()).isNotNull();
+    verify(repository)
+        .claimByPriority(
+            any(),
+            eq(2 * OutboxRelayWorker.SKIP_WINDOW),
+            any(),
+            any(),
+            eq("{0,6,6}"), // a third of the window for each lower class
+            eq(true));
+  }
+
+  /**
+   * Rows without an ordering key have no key to walk past: while a receiver is limited they are
+   * read on from an id cursor, window by window, then round again - and beside them the keyed
+   * rows, a row of each in turn.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void aLimitedReceiversRowsWithoutAKey_hideNothingBehindThem(boolean byClass) {
+    if (byClass) {
+      theClassesOn();
+    }
+    theSlowReceiverLimit(2);
+    List<Long> sent = hFails(true);
+    to(1L, "h/1");
+    to(2L, "h/2");
+    relay();
+    for (long id = 100; id < 160; id++) { // three skip windows of twenty
+      concurrent(id, null).setDestination("h/" + id);
+    }
+    OutboxEvent unkeyed = concurrent(200L, null);
+    unkeyed.setDestination("g/200");
+    OutboxEvent keyed = to(201L, "g/201");
+
+    worker.relayBatch(false);
+    idle(lane, 2);
+    assertThat(keyed.getRelayedOn()).isNotNull(); // in the first claim, beside the backlog
+    for (int claim = 2; claim <= 4; claim++) {
+      worker.relayBatch(false);
+      idle(lane, 2);
+    }
+
+    assertThat(unkeyed.getRelayedOn()).isNotNull();
+    assertThat(sent).contains(200L, 201L).hasSizeLessThanOrEqualTo(8); // h: one row a claim
+    OutboxEvent earlier = concurrent(99L, null); // before the cursor: the claims come round to it
+    earlier.setDestination("g/99");
+    for (int claim = 1; claim <= 4; claim++) {
+      worker.relayBatch(false);
+      idle(lane, 2);
+    }
+    assertThat(earlier.getRelayedOn()).isNotNull();
+  }
+
+  /** The rows the room had no place for keep their turn, whatever their kind. */
+  @Test
+  void whileAReceiverIsLimited_theRowsNotGoneThrough_areTheNextClaims() {
+    theSlowReceiverLimit(2);
+    List<Long> sent = hFails(true);
+    to(1L, "h/1");
+    to(2L, "h/2");
+    relay();
+    for (long id = 10; id < 14; id++) {
+      concurrent(id, null).setDestination("g/" + id);
+      to(id + 10, "g/" + (id + 10));
+    }
+
+    for (int claim = 1; claim <= 4; claim++) {
+      worker.relayBatch(false);
+      idle(lane, 2);
+      assertThat(sent.subList(2, sent.size())) // one keyed row and one without a key a claim
+          .hasSize(2 * claim)
+          .contains(9L + claim, 19L + claim);
+    }
+  }
+
+  /**
+   * A room of one - a busy lane frees one slot at a time: healthy keyed rows fill it at every
+   * claim, and the row without a key behind a limited receiver's backlog is still reached.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void inARoomOfOne_healthyKeyedRows_doNotHideARowWithoutAKey(boolean byClass) {
+    if (byClass) {
+      theClassesOn();
+    }
+    theSlowReceiverLimit(2);
+    OutboxConcurrentLane one = new OutboxConcurrentLane(2, 1, false, Duration.ofSeconds(5));
+    try {
+      OutboxRelayWorker busy = workerOn(one);
+      List<Long> sent = hFails(true);
+      for (long id = 1; id <= 2; id++) {
+        to(id, "h/" + id);
+        busy.relayBatch(false);
+        idle(one, 2);
+      }
+      CountDownLatch answer = new CountDownLatch(1);
+      doAnswer(
+              inv -> {
+                OutboxEvent row = inv.getArgument(0);
+                sent.add(row.getId());
+                if (row.getDestination().startsWith("h/")) {
+                  answer.await(10, TimeUnit.SECONDS);
+                }
+                return null;
+              })
+          .when(publisher)
+          .deliver(any());
+      to(3L, "h/3");
+      busy.relayBatch(false); // h's one slot is held from now on
+      idle(one, 1);
+      for (long id = 100; id < 120; id++) {
+        concurrent(id, null).setDestination("h/" + id);
+        to(id + 100, "g/" + (id + 100));
+      }
+      concurrent(300L, null).setDestination("g/300");
+
+      for (int claim = 1; claim <= 8; claim++) {
+        busy.relayBatch(false);
+        idle(one, 1);
+      }
+
+      assertThat(sent).contains(300L).doesNotContain(100L, 119L);
+      answer.countDown();
+      idle(one, 2);
+    } finally {
+      one.close();
+    }
+  }
+
+  /**
+   * The rows a claim reads while the pod leaves rows are bounded: they are locked and loaded with
+   * their payloads. Up to a room of fifty it reads ten times its room of each kind; a room of a
+   * hundred reads a thousand rows in all, not two; a larger room than the bound reads its room.
+   */
+  @ParameterizedTest
+  @CsvSource({"49, 490, 490", "50, 500, 500", "100, 500, 1000", "1200, 1200, 1200"})
+  void theRowsAClaimReadsPast_areBounded(int room, int ofEachKind, int byClass) {
+    theSlowReceiverLimit(2);
+    OutboxConcurrentLane large =
+        new OutboxConcurrentLane(room, room, false, Duration.ofSeconds(5));
+    try {
+      OutboxRelayWorker roomy = workerOn(large);
+      hFails(true);
+      to(1L, "h/1");
+      to(2L, "h/2");
+      roomy.relayBatch(false);
+      idle(large, room);
+      roomy.relayBatch(false);
+      theClassesOn();
+      roomy.relayBatch(false);
+
+      verify(repository).claimKeyedPastSkipped(any(), any(), eq(ofEachKind));
+      verify(repository).claimUnkeyedPastSkipped(any(), eq(0L), anyLong(), eq(ofEachKind));
+      verify(repository).claimByPriority(any(), eq(byClass), any(), any(), any(), eq(true));
+    } finally {
+      large.close();
+    }
+  }
+
+  /**
+   * Whose turn it is is forgotten once the pod leaves nothing: the last leaving claim took a row
+   * with a key, so one without was next - and when the pod next leaves rows a key is first again.
+   */
+  @Test
+  void onceNoReceiverIsLimited_theFirstTurnIsAKeysAgain() {
+    theSlowReceiverLimit(2);
+    OutboxConcurrentLane one = new OutboxConcurrentLane(2, 1, false, Duration.ofSeconds(5));
+    try {
+      OutboxRelayWorker busy = workerOn(one);
+      hFails(true);
+      for (long id = 1; id <= 2; id++) {
+        to(id, "h/" + id);
+        busy.relayBatch(false);
+        idle(one, 2);
+      }
+      doReturn(null).when(publisher).deliver(any());
+      to(3L, "h/3");
+      busy.relayBatch(false); // a leaving claim takes it, and its success ends the limit
+      idle(one, 2);
+      verify(repository).claimKeyedPastSkipped(any(), any(), anyInt());
+      clearInvocations(repository);
+      hFails(true);
+      for (long id = 4; id <= 5; id++) {
+        to(id, "h/" + id);
+        busy.relayBatch(false);
+        idle(one, 2);
+      }
+      verify(repository, times(2)).claimConcurrent(any(), any(), anyInt()); // no limit there
+      OutboxEvent unkeyed = concurrent(10L, null);
+      unkeyed.setDestination("g/10");
+      OutboxEvent keyed = to(11L, "g/11");
+
+      busy.relayBatch(false);
+      idle(one, 2);
+
+      assertThat(keyed.getRelayedOn()).isNotNull();
+      assertThat(unkeyed.getRelayedOn()).isNull();
+      verify(repository).claimKeyedPastSkipped(any(), any(), anyInt()); // limited again
+    } finally {
+      one.close();
+    }
+  }
+
+  /**
+   * Once the pod leaves nothing the rows without a key are read from the first again: when it next
+   * leaves rows, the id cursor of the time before is forgotten.
+   */
+  @Test
+  void onceNoReceiverIsLimited_theIdCursorIsBackAtTheFirstRow() {
+    theSlowReceiverLimit(2);
+    hFails(true);
+    to(1L, "h/1");
+    to(2L, "h/2");
+    relay();
+    for (long id = 100; id < 160; id++) {
+      concurrent(id, null).setDestination("h/" + id);
+    }
+    worker.relayBatch(false);
+    idle(lane, 2);
+    doReturn(null).when(publisher).deliver(any()); // h answers: one success of two slots, all back
+    worker.relayBatch(false);
+    idle(lane, 2);
+    verify(repository).claimUnkeyedPastSkipped(any(), longThat(id -> id > 0), anyLong(), eq(20));
+    assertThat(receiversLimited()).isZero();
+    hFails(true);
+    relay(); // the claim of a pod that leaves nothing; its two sends limit h again
+    assertThat(receiversLimited()).isEqualTo(1d);
+    clearInvocations(repository);
+
+    worker.relayBatch(false);
+    idle(lane, 2);
+
+    verify(repository).claimUnkeyedPastSkipped(any(), eq(0L), eq(Long.MAX_VALUE), eq(20));
+  }
+
+  /** The share of a lower class counts the rows TAKEN: rows the limit leaves do not use it up. */
+  @Test
+  void withTheClassesOn_theRowsLeft_doNotUseUpALowerClassesShare() {
+    theClassesOn();
+    theSlowReceiverLimit(2);
+    List<Long> sent = hFails(true);
+    to(1L, "h/1");
+    to(2L, "h/2");
+    relay();
+    long id = 10;
+    for (int i = 0; i < 30; i++) {
+      to(++id, "g/" + id).setPriority(OutboxPriority.HIGH);
+    }
+    for (int i = 0; i < 3; i++) {
+      to(++id, "h/" + id).setPriority(OutboxPriority.LOW); // in front of its class: h's
+    }
+    for (int i = 0; i < 3; i++) {
+      to(++id, "g/" + id).setPriority(OutboxPriority.LOW);
+    }
+
+    for (int claim = 1; claim <= 10; claim++) {
+      worker.relayBatch(false);
+      idle(lane, 2);
+    }
+
+    long low =
+        sent.stream()
+            .map(table::get)
+            .filter(row -> row.getPriority() == OutboxPriority.LOW)
+            .count();
+    assertThat(sent).hasSize(22);
+    assertThat(low).isEqualTo(2); // ten percent of twenty rows
+  }
+
+  /** A row the limit leaves does not use up the probe of its paused transport. */
+  @Test
+  void aRowTheLimitLeaves_usesUpNoProbeOfItsTransport() throws Exception {
+    theSlowReceiverLimit(1);
+    properties.getClaimPause().setAfterFailures(1);
+    properties.setBackoffBase(Duration.ofMillis(200));
+    doReturn("kafka").when(publisher).transport(any());
+    doReturn(true).when(publisher).transportDown(any(), any());
+    hFails(true);
+    to(1L, "h/1");
+    relay(); // h limited, its transport paused
+    CountDownLatch answer = new CountDownLatch(1);
+    doAnswer(
+            inv -> {
+              answer.await(5, TimeUnit.SECONDS);
+              return null;
+            })
+        .when(publisher)
+        .deliver(any());
+    hold(250);
+    to(2L, "h/2");
+    assertThat(worker.relayBatch(false).concurrent()).isEqualTo(1); // a probe: h's one slot
+    hold(450);
+    to(3L, "h/3");
+    OutboxEvent other = to(4L, "g/4");
+
+    assertThat(worker.relayBatch(false).concurrent()).isEqualTo(1); // h/3 left, g/4 the probe
+    answer.countDown();
+    idle(lane, 2);
+    assertThat(other.getRelayedOn()).isNotNull();
+  }
+
+  /** A publisher whose {@code receiver} fails with a linkage error: the claim goes on as well. */
+  @Test
+  void aPublisherWhoseReceiverCannotBeLinked_isNotLimited_andTheClaimGoesOn() {
+    theSlowReceiverLimit(2);
+    doThrow(new NoClassDefFoundError("a.missing.Type")).when(publisher).receiver(any());
+    to(1L, "g/1");
+
+    assertThat(relay()).isEqualTo(1);
+    assertThat(table.get(1L).getRelayedOn()).isNotNull();
+  }
+
+  /** The limit is the CONCURRENT lane's: an ORDERED batch to the same receiver goes as before. */
+  @Test
+  void theOrderedLane_isNotLimited_andItsSendsDoNotCount() {
+    theSlowReceiverLimit(2);
+    hFails(true);
+    for (long id = 1; id <= 3; id++) {
+      pending(id, 0).setDestination("h/" + id); // no lane stamped: ORDERED
+    }
+
+    relay();
+
+    assertThat(table.values()).allMatch(row -> row.getAttempts() == 1);
+    assertThat(receiversLimited()).isZero(); // three slow failures in a row, none of them counted
+    verify(repository, never())
+        .claimOrdered(any(), eq(properties.getBatchSize() * OutboxRelayWorker.SKIP_WINDOW));
+  }
+
+  /** A restarted relay starts the limit over: the sends its stop interrupted said nothing. */
+  @Test
+  void aRestartedRelay_startsTheLimitOver() {
+    theSlowReceiverLimit(2);
+    hFails(true);
+    to(1L, "h/1");
+    to(2L, "h/2");
+    relay();
+    assertThat(receiversLimited()).isEqualTo(1d);
+
+    worker.close();
+    worker.open();
+
+    assertThat(receiversLimited()).isZero();
+    to(3L, "h/3");
+    to(4L, "h/4");
+    assertThat(worker.relayBatch(false).concurrent()).isEqualTo(2);
+    idle(lane, 2);
   }
 }

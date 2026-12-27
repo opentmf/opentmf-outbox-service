@@ -69,6 +69,8 @@ class OutboxClaimPlanIT {
           Map.entry("now", "timestamptz"),
           Map.entry("after", "varchar"),
           Map.entry("until", "varchar"),
+          Map.entry("above", "bigint"),
+          Map.entry("upTo", "bigint"),
           Map.entry("limit", "int"),
           Map.entry("cutoff", "timestamptz"),
           Map.entry("destination", "varchar"),
@@ -795,11 +797,30 @@ class OutboxClaimPlanIT {
     from generate_series(1, 20000) g""",
     """
     insert into outbox (aggregate_type, aggregate_id, event_type, destination, payload,
+      created_on, attempts, next_attempt_on, lane, ordering_key)
+    select 'stale', 'a', 'e', 'free', '{}', now(), 0, now() - interval '1 second',
+      'CONCURRENT', null
+    from generate_series(1, 5000) g""",
+    """
+    insert into outbox (aggregate_type, aggregate_id, event_type, destination, payload,
       created_on, attempts, next_attempt_on, parked_on, lane, ordering_key)
     select 'stale', 'a', 'e', 'hub:p', '{}', now(), 5, now(), now(),
       case when g % 2 = 0 then 'CONCURRENT' else 'ORDERED' end, null
     from generate_series(1, 2000) g"""
   };
+
+  /** An id with half of the open CONCURRENT rows without a key above it. */
+  private static String unkeyedInTheMiddle() throws SQLException {
+    try (Connection c = connect();
+        Statement st = c.createStatement();
+        ResultSet rs =
+            st.executeQuery(
+                "select (min(id) + max(id)) / 2 from outbox where relayed_on is null"
+                    + " and lane = 'CONCURRENT' and ordering_key is null and parked_on is null")) {
+      rs.next();
+      return rs.getString(1);
+    }
+  }
 
   /**
    * Every statement the relay and the gauges run, on the statistics as they are: the claims take
@@ -829,6 +850,40 @@ class OutboxClaimPlanIT {
     assertThat(headKeysUnderBothModes("hub:k5000", FULL_BATCH, FULL_BATCH_BUFFER_BOUND))
         .as(state + ": a short first pass's head keys")
         .containsOnly((long) FULL_BATCH);
+    // the claim of a pod that leaves rows (1.13.0): the keyed part alone, and the rows without a
+    // key as a range of their own index, from any id on
+    assertThat(
+            claimedUnderBothModes(
+                mode ->
+                    explain(
+                        OutboxSkippingClaimSql.KEYED,
+                        mode,
+                        Map.of(
+                            "now", "now()",
+                            "after", "'hub:k5000'",
+                            "limit", String.valueOf(FULL_BATCH))),
+                FULL_BATCH,
+                FULL_BATCH_BUFFER_BOUND))
+        .as(state + ": leaving rows, the keyed part")
+        .containsOnly((long) FULL_BATCH);
+    Map<String, String> unkeyed =
+        Map.of(
+            "now", "now()",
+            "above", unkeyedInTheMiddle(),
+            "upTo", "9223372036854775807",
+            "limit", String.valueOf(FULL_BATCH));
+    assertIndexedOnly(
+        state + " leaving rows, no key",
+        OutboxSkippingClaimSql.UNKEYED,
+        unkeyed,
+        List.of("ix_outbox_concurrent_unkeyed"));
+    for (String mode : PLAN_MODES) {
+      JsonNode plan = explain(OutboxSkippingClaimSql.UNKEYED, mode, unkeyed).get("Plan");
+      assertThat(plan.get("Actual Rows").asLong()).isEqualTo(FULL_BATCH);
+      assertThat(plan.get("Shared Hit Blocks").asLong() + plan.get("Shared Read Blocks").asLong())
+          .as("%s leaving rows, no key, %s: buffers", state, mode)
+          .isLessThanOrEqualTo(FULL_BATCH_BUFFER_BOUND);
+    }
     // the ORDERED claim: its own index under both plan modes (its lane test a literal, 1.9.0)
     assertIndexedOnly(
         state + " ORDERED claim",

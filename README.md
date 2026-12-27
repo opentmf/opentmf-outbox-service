@@ -431,7 +431,16 @@ sequenceDiagram
   ONE statement that tries every candidate
   key's advisory lock, ONE re-check, ONE stamp per distinct lease length
   (usually one), and the commit. 1.5.x paid a lock statement per key and a
-  flushed update per row on the relay thread.
+  flushed update per row on the relay thread. **While the pod leaves rows** - a
+  transport is paused or a receiver limited (1.13.0) - a claim costs more: up to
+  five reads before the key locks (the keys, the head-key read, the keys' wrap,
+  the rows without a key and their wrap; one with the priority classes on), and
+  it locks and loads, payloads included, up to 20 times its room of rows, 1,000
+  at most (twice the room when that is more), however few it takes; it tries the
+  advisory lock of every key among them, up to 500 in its one transaction, 1,000
+  with the priority classes on. With large
+  payloads that is the memory to count on. A paused claim of 1.12.0 read 10
+  times its room, without a bound.
   - The ORDERED claim reads its batch from its own index in `id` order.
   - The CONCURRENT claim reads the keys in flight through the lease index. It
     steps from key to key through the keyed index, **round-robin from a
@@ -695,6 +704,11 @@ opentmf:
     claim-pause:             # a pod whose transport is down leaves its rows to others (1.11.0)
       after-failures: 5      # failed sends over a transport in a row that pause it; 0 = never
       max: 1m                # longest wait between two probe rows; a row due longer is taken
+    priority:                # priority classes on the CONCURRENT lane (1.13.0)
+      enabled: false         # false = the relay of 1.12.0; a class is stored and not read
+      reserved-share:
+        normal: 20           # percent of the claimed rows kept for NORMAL while it has rows due
+        low: 10              # percent kept for LOW
     maintenance:             # the bounded bulk operations: prune, unpark by filter
       batch-size: 5000       # rows per batch - each its own short transaction
       time-budget: 10s       # one call stops after this and says more remain
@@ -705,6 +719,9 @@ opentmf:
                              # send-side lever; size the connection pool above it
       key-run: 8             # rows of one ordering key one claim takes and one slot sends in
                              # order (1.12.0); 1 = one row of a key per claim, as up to 1.11.0
+      slow-receiver:         # a receiver that hangs or fails slowly holds one slot (1.13.0)
+        after-failures: 3    # slow failures to one receiver in a row that limit it; 0 = never
+        slower-than: 1s      # how long a failed send held its slot to count as slow
     kafka:                   # the default Kafka publisher (1.5.0)
       lane: ORDERED          # ORDERED | CONCURRENT - CONCURRENT for per-key order across pods
       ordering-key: AGGREGATE_ID  # on CONCURRENT: AGGREGATE_ID | NONE
@@ -743,6 +760,11 @@ opentmf:
 | `stamp-trace-context` | `boolean` | `true` | A row appended without a `traceparent` header stores the trace context current at the append (1.12.0; see "Append events"). `false` stores only the headers the caller gives, as up to 1.11.0. |
 | `claim-pause.after-failures` | `int` | `5` | Failed sends over one transport in a row (the publisher says the transport was out of reach), with no success between them, after which this pod leaves that transport's rows to the other pods (1.11.0; see "A pod whose transport is down"). `0` switches the pause off. |
 | `claim-pause.max` | `Duration` | `1m` | While paused, the pod takes one probe row: the first `backoff-base` after the pause, each next one twice as long after the one before, never longer apart than this. A paused transport's row due for longer than this is taken anyway - no pod is sending it. Positive (validated at boot). |
+| `concurrent.slow-receiver.after-failures` | `int` | `3` | Sends to one receiver in a row that failed slowly, with no successful send between them, after which that receiver's rows hold ONE CONCURRENT slot of this pod (1.13.0; see "A receiver that hangs or fails slowly"). `0` switches the limit off: the lane of 1.12.0. |
+| `concurrent.slow-receiver.slower-than` | `Duration` | `1s` | How long a failed send held its slot to count as slow. A faster failure never brings a limit about; while a receiver is limited it doubles its slots, as a success does. |
+| `priority.enabled` | `boolean` | `false` | Whether the CONCURRENT lane's claim reads the rows' priority classes (1.13.0; see "Priority classes"). `false` = the claim of 1.12.0, a class stored and ignored. `true` needs the indexes of `db/changelog/opentmf-outbox-priority.sql`: the start is refused without them. The ORDERED lane never reads a class. |
+| `priority.reserved-share.normal` | `int` | `20` | Percent of the claimed rows kept for `NORMAL` while it has rows due, over consecutive claims. 1-99 (validated at boot). |
+| `priority.reserved-share.low` | `int` | `10` | The same for `LOW`. 1-99, and the two together below 100: the rest is `HIGH`'s (validated at boot). |
 | `maintenance.batch-size` | `int`    | `5000`  | Rows per batch of a bulk operation (prune, unpark by filter); each batch is its own transaction, no entity loaded. |
 | `maintenance.time-budget` | `Duration` | `10s` | One bulk call runs batches until none are left or this is spent - it is not one batch per call; the answer says `moreToPrune` / `moreToUnpark` and the caller calls again. Set it below any statement or call limit on the prune's path. |
 | `ops-endpoints`  | `boolean`  | `true`  | `false` removes the library's `/ops` controller entirely. A `@ConditionalOnProperty` key read at boot, not a bound field. |
@@ -759,7 +781,8 @@ per-service metric prefix. Without a `MeterRegistry` bean the relay still works
 daemon thread (`opentmf-outbox-metrics`) refreshes every `metrics-refresh` (default
 15 s, first refresh at start). Each refresh runs four queries, each answering both lanes
 in one statement and each lane served by its own partial index over the OPEN rows; none
-reads the relayed history.
+reads the relayed history. With the priority classes on (1.13.0) it runs four more, one for
+each gauge by class, each over a class index.
 - **Per lane (1.4.0).** `pending`, `in-flight`, `parked` and `relay-lag` carry a `lane`
   tag, `ordered` or `concurrent`: the lane the row was stamped with at append, a row
   written before 1.3.0 counting as `ordered`. Each is two series, so a slow HTTP
@@ -773,6 +796,16 @@ reads the relayed history.
   never a misleading zero.
 - `relay-lag` is computed at read time from the oldest open row's instant, so it keeps
   growing between refreshes.
+- **By priority class (1.13.0), only with `opentmf.outbox.priority.enabled=true`:** six
+  more meters under `opentmf.outbox.priority.*`, each three series by `priority` =
+  `high`, `normal`, `low`, there from the start. **They count the rows of the
+  CONCURRENT lane only** - the lane the classes are read on - so they are never the
+  whole table: the meters by lane stay the whole picture, with their names, tags and
+  values unchanged. Each row counts in its OWN class (none = `normal`), also when a more
+  urgent row of its key pulled it forward. The four gauges are read in the same refresh
+  by four more statements over the class indexes; a failed one fails the refresh as a
+  whole. With the switch off none of these meters exists and none of these statements
+  runs.
 - **Measured** with 1,000,000 relayed rows: idle, each query 0.1–0.9 ms. With 100,000
   rows pending, the pending count reads its index in about 7 ms (it grows with the
   OPEN rows only); the other three stay under 1 ms. Those were the 1.3.0 figures; the
@@ -790,6 +823,13 @@ reads the relayed history.
 | `opentmf.outbox.relay-lag` | gauge by `lane` | Seconds the lane's oldest *released* pending row has been deliverable (a held row is not lagging) |
 | `opentmf.outbox.relay.running` | gauge | 1 while THIS pod's relay runs, else 0 (1.12.0) — read in the pod, no database; 0 while the context is stopped or paused, and after a stop whose restart was refused (an ERROR names the thread of the previous run still running); **alert when it reads 0 in a running service** |
 | `opentmf.outbox.claims.paused` | gauge by `transport` | 1 while THIS pod leaves the transport's rows to the other pods after failed sends in a row, else 0 (1.11.0) — read in the pod, no database; a series per transport from its first pause (`kafka` for the library's Kafka publisher); **alert when it stays 1** on one pod while others relay: that pod cannot reach the transport |
+| `opentmf.outbox.receivers.limited` | gauge | How many receivers THIS pod holds to one CONCURRENT send slot after sends in a row that failed slowly (1.13.0) — read in the pod, no database; 0 while every receiver answers, from the start; **alert when it stays above 0**: a receiver hangs or answers its errors late, and its rows go out one at a time per pod (a WARN line names it) |
+| `opentmf.outbox.priority.pending` | gauge by `priority` | CONCURRENT rows of the class not yet relayed nor cancelled, parked and in-flight included (1.13.0, classes on) |
+| `opentmf.outbox.priority.parked` | gauge by `priority` | CONCURRENT rows of the class parked (1.13.0, classes on) |
+| `opentmf.outbox.priority.in-flight` | gauge by `priority` | CONCURRENT rows of the class under a live lease, send not booked yet (1.13.0, classes on) |
+| `opentmf.outbox.priority.relay-lag` | gauge by `priority` | Seconds the class's oldest pending CONCURRENT row that is NOT parked has been deliverable (1.13.0, classes on) - **the starvation signal**: it grows while a class is not served. Unlike `relay-lag` by lane it leaves parked rows out, so a parked row never reads as a class that waits |
+| `opentmf.outbox.priority.relayed` | counter by `priority` | CONCURRENT rows of the class relayed (1.13.0, classes on) - the shares as they were served: `rate()` of one class over the sum |
+| `opentmf.outbox.priority.wait` | timer by `priority` | From the instant a CONCURRENT row became deliverable (its hold's end, if later) to the start of the send that relayed it, for rows relayed at their FIRST attempt (1.13.0, classes on) - what the class bought; a row that was sent before is left out, its wait is its backoff's |
 | `opentmf.outbox.relayed`   | counter | Successful relays, tagged by `destination`         |
 | `opentmf.outbox.dropped`   | counter | Rows given up by a publisher's DROP policy, tagged by `destination` (never counted as relayed) |
 | `opentmf.outbox.attempts`  | summary | Delivery attempts a relayed row took               |
@@ -842,7 +882,12 @@ lanes' claim indexes), `005-outbox-gauge-and-prune-indexes` (1.3.0) and
 `009-outbox-key-token` (1.12.0: `key_token`, part of the idempotency key) and
 `010-outbox-aggregate-lookup` (1.12.0: `ix_outbox_aggregate` on
 `(aggregate_type, aggregate_id, id)`, for a service's lookup of an aggregate's
-rows). 004–006, 008 and 010 build their indexes `CONCURRENTLY`.
+rows) and `011-outbox-priority` (1.13.0: `priority`, the row's priority class -
+one nullable column). 004–006, 008 and 010 build their indexes `CONCURRENTLY`.
+
+A second changelog, `db/changelog/opentmf-outbox-priority.sql`, is OPT-IN: the
+four indexes of the priority classes, for a service that switches them on (see
+"Priority classes"). It is included after the one above and never by it.
 
 **Upgrading** needs no consumer change at any step: the included changelog
 applies the missing changesets on the next start (nullable columns only, no
@@ -978,6 +1023,35 @@ the exhaustion outcome (the destination said retrying is pointless); any other
 + the `dropped` counter — no relayed listener fires and `relayed` is not
 incremented.
 
+#### A record too large for Kafka (1.13.0)
+
+The library's Kafka publisher throws `TerminalOutboxException` for one failure of its own: a
+record Kafka refuses as too large - the producer against its `max.request.size`, or the broker
+against the topic's `max.message.bytes`. No retry makes the record fit, so the row reaches its
+exhaustion outcome (parked, by default) at that first attempt, and its `last_error` says how
+large the record is and what the producer's limit is:
+
+```
+TerminalOutboxException: Outbox row 4711 is too large for Kafka topic comm.delivery.v1 and is
+not retried: key 36 bytes, value 2000011 bytes, 3 headers 87 bytes; the producer's
+max.request.size is 1048576, the topic's max.message.bytes is the broker's.
+RecordTooLargeException: The message is 2000222 bytes when serialized which is larger than
+1048576, which is the value of the max.request.size configuration.
+```
+
+(one line in the row; wrapped here.) The sizes are computed from the record as UTF-8 - what a
+string serializer writes; the text carries sizes and names only, never the payload, the key or
+a header's value. The producer's limit is the one this pod knows: the topic's own limit is the
+broker's, and when the broker is the one that refuses, Kafka's words at the end name no figure.
+Up to 1.12.0 such a row was retried through its whole budget - ten attempts, about half an hour
+with the defaults - and parked with `KafkaException: Send failed`.
+
+Unparking the row sends the same record again: raise the limit that refused first, or cancel the
+row. A service with an `OutboxFailureText` bean gives the stored text itself, as for every
+failure; the failure it is handed is the `TerminalOutboxException`, its cause chain ends in
+Kafka's `RecordTooLargeException`. This is the second line of defence - a service that can
+produce a large payload measures it before it appends.
+
 #### A pod whose transport is down (1.11.0)
 
 A pod that cannot reach its transport - its Kafka broker out of reach from that pod while
@@ -998,11 +1072,12 @@ marks the pause and the resume; `opentmf.outbox.claims.paused{transport}` reads 
 
 - **Who names a transport.** The library's Kafka publisher names `kafka`, and counts a failure
   as the transport's when the producer gave up waiting (metadata, delivery, acknowledgement)
-  or met another retriable error; a record the cluster refused (too large, an unauthorised
-  topic) is the record's. Its HTTP publisher names none: a receiver that is down is down for
-  every pod, and pausing would hold back every other receiver's rows (a lane-wide pause let
-  354 of 1,000 healthy rows through in a minute beside one dead subscriber; without, all
-  1,000). A consumer publisher names one only where a failure can be one pod's.
+  or met another retriable error; a record the cluster refused (an unauthorised topic) is the
+  record's, and one refused as too large is terminal (above). Its HTTP publisher names none:
+  a receiver that is down is down for every pod, and pausing would hold back every other
+  receiver's rows (a lane-wide pause let 354 of 1,000 healthy rows through in a minute beside
+  one dead subscriber; without, all 1,000). A consumer publisher names one only where a failure
+  can be one pod's.
 - **A send that outran its bound counts (1.12.0).** The send heartbeat interrupts a send
   still running at its bound (the larger of its lease and its send timeout); that failure
   counts towards the pause whatever the publisher makes of the interrupt - the transport did
@@ -1043,6 +1118,130 @@ marks the pause and the resume; `opentmf.outbox.claims.paused{transport}` reads 
   claimed again at once over skipped rows (33 times in 4 s); without the unattended rule the
   30 starved.
 
+#### A receiver that hangs or fails slowly (1.13.0)
+
+A send holds its CONCURRENT slot until it ends. A receiver that answers at once - a 2xx, or
+an error - frees the slot in milliseconds; one that accepts the connection and never answers,
+or answers its error after seconds, keeps it for the whole send. Up to 1.12.0 a backlog for
+such a receiver took every slot of every pod, and the rows of the receivers that answer
+waited behind it: with 2,000 rows queued for a receiver that failed after 11 s, the rows of a
+healthy one waited a median of 279 s (two pods, eight slots each); 318 s with a receiver that
+never answered. A receiver that refuses at once does nothing of the kind.
+
+Since 1.13.0 a pod limits such a receiver:
+
+- **When.** A send that fails only after holding its slot longer than
+  `concurrent.slow-receiver.slower-than` (1 s) is a slow failure. After
+  `concurrent.slow-receiver.after-failures` (3) slow failures to one receiver in a row, with
+  no successful send to it between them, the receiver is limited on that pod. A fast failure
+  counts nothing towards the limit: a receiver that refuses at once is never limited by it,
+  and a receiver that answers is never limited.
+- **What.** A limited receiver's rows hold ONE slot of the pod, queued or sending - that one
+  send is also its probe. Its other rows are left by the claim: not leased, not attempted,
+  no attempt paid, no backoff; they stay due, each the head of its key, so the rows of their
+  keys keep their order. The claim reads past them and takes the other receivers' rows: it
+  reads a skip window of ten times its room of keys and as many rows without a key - 500 of
+  each at most, or its room when that is more - each on from where the last claim got. The
+  two kinds take turns, and a turn ends with a row TAKEN: the rows left on the way do not
+  use it up (since 1.13.0 the claim pause of a transport reads its CONCURRENT rows the same
+  way). A row of a limited receiver rides no
+  key's run, and as a head it runs alone.
+- **How it ends.** Every successful send to the receiver doubles the slots it may hold - one,
+  two, four - and when that reaches `max-in-flight` the limit is gone: three successes in a
+  row on the default eight slots. A fast failure doubles them too: a receiver that refuses at
+  once holds no slot, and its rows are claimed as many at a time as those of any receiver that
+  refuses. A slow failure meanwhile puts it back to one, so a receiver
+  that answers one request in many never gets the slots back. The rows the limit left were
+  never attempted: they are due at once when the receiver answers again. A limited receiver
+  the pod holds no row for and has sent nothing to for 15 minutes is limited no more.
+- **Who is a receiver.** What the publisher names (`OutboxPublisher.receiver`, a default
+  method returning null = never limited). The library's HTTP publisher names the address's
+  ORIGIN - scheme, host and port, the scheme's default port left out - so one host is one
+  receiver whatever the paths; its Kafka
+  publisher names none (a broker out of reach is the claim pause's). A service's own
+  CONCURRENT publisher is limited only once it names its receivers - name what answers, or
+  hangs, together:
+
+  ```java
+  public String receiver(OutboxEvent e) { return clientNameOf(e); }  // null = never limited
+  ```
+- **What tells.** `opentmf.outbox.receivers.limited` counts the receivers the pod limits now
+  (0 from the start); a WARN line names the receiver when it is limited and when it is not
+  any more.
+
+What the limit costs, and where it ends:
+
+- **The limited receiver's rows go out one at a time per pod.** They reach their attempt
+  budget, and park, far later than up to 1.12.0 - thousands of rows for a dead receiver in
+  days, where they took about half an hour - and are open and overdue meanwhile:
+  `relay-lag` and `pending` show them. Alert on `receivers.limited`, not on the parked rows.
+- **A receiver that mostly fails slowly is held too,** also when one request in a few
+  succeeds: it then moves between one slot and two. That is the limit doing its work - its
+  slow failures are what took the slots - and it is less throughput for that receiver than up
+  to 1.12.0. A receiver that mostly answers is not touched. Measured (two pods of eight
+  slots, the invariants suite's F6): a receiver failing one request in ten after 2 s was not
+  held - its rows waited 25 ms at the median, 330 ms at p99; through 45 s in which it failed
+  every request after 5 s both pods held it to one slot, and the rows of a healthy receiver
+  beside it never waited longer than 4.7 s; when it answered again, the 1,501 rows appended
+  for it up to then were all relayed 7 s later, and the limit was gone.
+- **A receiver that is slow and answers is not limited.** Only failures count: a receiver
+  that takes seconds for its 2xx holds its slots as before - raise `max-in-flight`, or give it
+  a publisher and a lane of its own.
+- **The first slow sends still take the slots once.** A pod learns from three slow failures,
+  so a backlog for a receiver that just began to hang holds the pod's slots for one send's
+  length before the limit is there; the other receivers' rows wait that once.
+- **A send that never returns costs its slot, not its receiver.** At its send bound (the lease
+  or the send timeout, the larger: 2 minutes on the defaults) the heartbeat presumes a send
+  hung and interrupts it; from then on it no longer counts against a limited receiver, the
+  receiver's next row goes out as its probe, and the hung row's lapse is booked as a failed
+  attempt. A blocking call that does not hear the interrupt still keeps its thread, and with it
+  one slot of the lane, until the pod restarts: a limited receiver that keeps hanging that way
+  costs a pod about one more slot per send bound, where it could take all of them within one
+  bound up to 1.12.0. The remedy is a read timeout on the client.
+- **Per pod, in memory.** Every pod learns by its own sends, and a restarted pod learns
+  again. A limited receiver holds one slot on each pod.
+- **One origin is one receiver.** Several backends behind one gateway address are one
+  receiver to the HTTP publisher: while the others answer through it, a hung one among them
+  is not limited - their successes come between its failures - and holds slots as up to
+  1.12.0. An installation that puts ALL its receivers behind one gateway address has one
+  limit for all of them: the limit then tells nothing apart, and when the gateway itself
+  fails slowly every row behind it is held to the one slot. A publisher of the service's own
+  can name each backend: `receiver` is asked for every row, so one publisher whose rows go to
+  different services names each row's own.
+- **The rows left stay due.** Every claim of that pod reads its skip window while a receiver
+  is limited, and another receiver's row behind a large backlog of the limited one is found
+  when the claims have read past that backlog: one window of it a claim - ten times the
+  claim's room, 500 rows at most - for rows with a key and for rows without one, and also
+  while healthy rows of the other kind fill the room, even a room of one. Healthy rows of its
+  OWN kind ahead of it are sent before it, in their turn, as ever. With the priority classes
+  on, one window (1,000 rows at most) is divided among the three classes and, inside a class,
+  between its keys and its rows without a key; a part that is not used goes to the others. A
+  backlog of the same class is then read past in about six times as many claims, ten times in
+  a room of one, counted over the claims in which the class has its turn - and a backlog of
+  ANOTHER class costs no claim: each class has its own part of every window. The bound of
+  1,000 rows a claim is for the memory: the rows are loaded with their payloads. Its price: in
+  a room of 100, the default `batch-size`, a backlog of one kind is read past at 500 rows a
+  claim, not at 1,000.
+  A busy pod claims after every send; a quiet one, which nothing nudges, claims at its sweep, every
+  `sweep-interval` (5 s). So while rows are left, the sweep claims again and reads on past them,
+  500 rows a sweep at most, unless its first claim alone reads more. A pod that leaves nothing -
+  no receiver limited, no transport paused - claims as before. Measured on a busy machine with
+  10,000 keys of a limited receiver due and claims of 7 rows: another receiver's row behind them
+  went out after 21 sweeps, under two minutes, against 119, ten minutes, with one claim a sweep.
+  Such a sweep read 490 rows instead of 70; it took 0.2 s instead of 0.09 s with payloads of 200
+  bytes, and 0.26 to 0.36 s instead of 0.05 s with payloads of 64 KB, for which it allocated 65
+  MiB instead of 9. In a room of 100 the first claim reads 500 rows by itself (1,000 with the
+  classes on), and the sweep adds none.
+  Measured (F6, on a machine busy with other work): with 2,000 rows due for a receiver
+  failing after 11 s, the rows of a healthy receiver appended beside them at 20 a second
+  waited 116 ms at the median and 5.3 s at most - the first sends, before the limit - none
+  past the bound of 11 s; after the first 20 s the slow receiver held two of the sixteen
+  slots. With a receiver that never answered (a read timeout of 6.5 s): 178 ms at the median,
+  1.3 s at most. The longest wait varies from run to run with the instant the slow sends begin.
+- **The CONCURRENT lane only.** An ORDERED row is sent in `id` order by the lane's one
+  thread, as before; a receiver that hangs there holds that lane for its sends, as before.
+- `concurrent.slow-receiver.after-failures: 0` switches the limit off: the lane of 1.12.0.
+
 ### Lanes, lease and the booking hook (`OutboxPublisher`, 1.3.0)
 
 Five more default methods. Leave them all alone and a publisher stays on the
@@ -1077,6 +1276,208 @@ return new OutboxPublisher() {
 - A publisher that wrote to the database inside `publish` (1.1.0's documented
   contract) must move the write into `onBooked`. In `publish` it would now
   commit on its own, or fail for want of a transaction.
+
+### Priority classes (1.13.0)
+
+A row can carry a priority class - `HIGH`, `NORMAL` or `LOW` - given at
+append and never changed afterwards:
+
+```java
+outboxWriter.append(
+    OutboxAppend.of("order", orderId, "order.confirmed.v1", callbackUrl, fact)
+        .withPriority(OutboxPriority.HIGH));
+```
+
+A row without a class is served as `NORMAL`. The class is stored in the
+`priority` column (changeset `011-outbox-priority`: one nullable column, no
+default, no rewrite).
+
+**Nothing changes until you switch it on.** While
+`opentmf.outbox.priority.enabled` is `false` - the default - the relay claims
+with the statements of 1.12.0, their text unchanged, and a class given at
+append is stored and not read. A service can therefore write classes first and
+switch on later.
+
+**Switching on takes two steps:**
+
+1. include the changelog of the class indexes, after the library's own:
+
+   ```xml
+   <include file="db/changelog/opentmf-outbox.sql" relativeToChangelogFile="false"/>
+   <include file="db/changelog/opentmf-outbox-priority.sql" relativeToChangelogFile="false"/>
+   ```
+
+   It builds four partial indexes over the open rows of the CONCURRENT lane,
+   `CONCURRENTLY`: `ix_outbox_priority_keyed`, `ix_outbox_priority_unkeyed`
+   (the claim), `ix_outbox_priority_since` and `ix_outbox_priority_parked`
+   (the gauges by class). A service that never switches the classes on never
+   includes it and pays for none of them.
+2. set `opentmf.outbox.priority.enabled: true`.
+
+With the switch on and an index missing or invalid, the start is refused with
+one error that names each such index and the changelog. Without the indexes
+every claim would read the whole backlog.
+
+**On a large table, without a build at a start.** The first start that includes
+the changelog lasts as long as the build, and a start-up probe that ends sooner
+kills the pod in the middle of it. A service that cannot give it the time
+builds the indexes itself, while it runs - a supported way:
+
+1. Roll 1.13.0 with the classes off and WITHOUT the second changelog. The
+   library's own changelog adds the column the indexes read.
+2. Run these four statements, one by one and outside a transaction (`psql`
+   does; a migration tool may open one). They take no lock that stops the
+   appends or the relay:
+
+   ```sql
+   create index concurrently ix_outbox_priority_keyed on outbox ((case priority when 'HIGH' then 1 when 'LOW' then 3 else 2 end), ordering_key, id) include (priority) where lane = 'CONCURRENT' and ordering_key is not null and coalesce(parked_on, cancelled_on, relayed_on) is null;
+   create index concurrently ix_outbox_priority_unkeyed on outbox ((case priority when 'HIGH' then 1 when 'LOW' then 3 else 2 end), id) include (priority) where lane = 'CONCURRENT' and ordering_key is null and coalesce(parked_on, cancelled_on, relayed_on) is null;
+   create index concurrently ix_outbox_priority_since on outbox ((case priority when 'HIGH' then 1 when 'LOW' then 3 else 2 end), (greatest(created_on, coalesce(release_at, created_on)))) where lane = 'CONCURRENT' and coalesce(cancelled_on, parked_on, relayed_on) is null;
+   create index concurrently ix_outbox_priority_parked on outbox (priority) where lane = 'CONCURRENT' and parked_on is not null and relayed_on is null and cancelled_on is null;
+   ```
+
+   One that fails leaves an INVALID index of its name: `drop index concurrently`
+   it and run the statement again. The file's four `comment on index` statements
+   only describe the indexes; run them too if your databases are compared with
+   one another - the changeset does not, once it is marked ran.
+3. Set `opentmf.outbox.priority.enabled: true` at a later start. The check at
+   the start asks for the four names, valid - not for who built them.
+
+The second changelog may be included at that start, later, or never: over four
+valid indexes of these names its changeset is marked ran and touches none.
+Include it once they are there, so that a new database gets them too. While one
+is missing or invalid, it drops and builds all four.
+
+**Copy the statements exactly: an index built by hand is yours to correct.** The
+changeset goes by the names and does not heal it. The start goes on, because no
+order and no row depends on it - but a claim may read the whole backlog. The
+likely mistake is the order of the three columns in the `coalesce`: PostgreSQL
+matches the condition by its text, the order differs from the older claim
+indexes' on purpose, and with another one the index is never read. One WARN per
+index says that it differs from the library's, what was found and what the
+changelog builds. It compares the columns in order, uniqueness and the
+condition's parts - the lane, the null tests, the order in the `coalesce` - not
+the class expression; a condition with a part more than the library's is not
+noticed. It is proven on PostgreSQL 18.1. To have the library build them again,
+drop the four indexes and, if the changeset was marked ran, its record too -
+then the next start with the changelog included runs it:
+
+```sql
+delete from databasechangelog
+ where author = 'opentmf-outbox' and id = 'priority-001-claim-and-gauge-indexes';
+```
+
+**What the relay does then, on the CONCURRENT lane:**
+
+- A claim fills its room with `HIGH` rows first, then `NORMAL`, then `LOW`.
+- **A reserved share keeps the two lower classes moving.** While `NORMAL` has
+  rows due, `reserved-share.normal` percent of the rows claimed are its own
+  (default 20); `reserved-share.low` percent are `LOW`'s (default 10). The
+  share is kept over consecutive claims, not inside each one: a claim with room
+  for one row gives `LOW` every tenth row. A share a class does not use goes to
+  the others. Under a standing flood of `HIGH` rows, `NORMAL` and `LOW` rows
+  still leave at their shares; without `HIGH` rows, `NORMAL` takes what `LOW`
+  is not owed. While the pod leaves rows (a limited receiver, a paused
+  transport), the share counts the rows taken, never the rows left.
+- Inside a class nothing changes: its keys take turns round-robin (each class
+  keeps its own cursor), its rows without a key go in `id` order.
+
+**The class never reorders the rows of one ordering key.** It decides which
+KEY is served next, never which row of a key. A key is served in the turn of
+its most urgent due row, and what leaves is the key's FIRST due row, whatever
+that row's own class. An urgent row therefore pulls the earlier rows of its key
+forward with it; it never passes them. Everything that guards a key's order -
+one row of a key in flight at a time, in one pod and across pods, the key's
+run - is as before and reads no class. When the rows of one key carry several
+classes, the lower rows in front of an urgent one leave in the urgent class's
+turn and do not count against their own class's share.
+
+**What the classes do not do** - read this before relying on them:
+
+- **CONCURRENT lane only.** An ORDERED row is sent in `id` order whatever its
+  class; the class is stored and ignored. The library's Kafka publisher rides
+  ORDERED unless `opentmf.outbox.kafka.lane=CONCURRENT`. The first row with a
+  class that is stamped ORDERED while the switch is on logs one WARN per pod.
+- **A claimed row is not overtaken.** The class orders the CLAIMS. A row
+  already claimed - in the hand-off queue or in a slot - keeps its place, and
+  one claim hands its rows over most urgent first. An urgent row appended now
+  waits for the queue ahead of it (as deep as the slots start within about a
+  second) and for a free slot. More slots (`concurrent.max-in-flight`) shorten
+  that wait; the class cannot.
+- **The share counts rows, not time.** A `LOW` row to a slow receiver holds its
+  slot for as long as its send takes.
+- **Each pod keeps its own account of the shares**, in memory. A restarted pod
+  starts it again; over many claims the shares hold per pod and so for all.
+- **Pods may differ while you roll out.** A pod with the switch off, and a pod
+  of an earlier version, claim by key round-robin whatever the classes. Every
+  key's order holds across such pods (the invariants suite runs a pod with the
+  classes on, one with them off and one of the previous release on one table);
+  the urgency and the shares hold only in the pods that have the switch on.
+- **Many keys with rows of two classes cost the lower class a walk.** Such a
+  key belongs to its more urgent class, so the lower class steps over it. One
+  claim steps over at most `max(200, 4 x room)` keys per class and goes on from
+  there at once in the next claim - for at most 50 such claims in one pass of
+  the relay, then in its next pass - so a lower class's key behind tens of
+  thousands of such keys is reached after some claims, not in the first.
+- A row that backs off, is held (`releaseAt`) or parked is not due, exactly as
+  before; the claim pause of a transport that is down works as before and
+  reads no class.
+- A value in the column that the library does not know - written by hand, or
+  by a later version - is served as `NORMAL`.
+- With the switch on, the claim is one statement that PostgreSQL plans once per
+  connection and then reuses (its plan cache). A pool or proxy that keeps no
+  server-side prepared statements (pgjdbc `prepareThreshold=0`, a
+  transaction-pooling proxy) plans it for every claim - 12-13 ms each on the
+  table measured below, against 7 ms for the claim without classes.
+- **A class none of whose keys can be served** - tens of thousands of keys all
+  backing off against a receiver that is down, say - is walked once round per
+  pass of the relay, in steps of `max(200, 4 x room)` keys, one statement a
+  step for all three classes together: a pass takes as many claims as the
+  LARGEST such class has steps (26 for 5,100 keys at a small room), and never
+  more than 50 in a row - a longer round goes on in the next pass, so the
+  relay's other work, the ORDERED lane's claim included, waits for 50 claims at
+  most. The claim without classes does the same order of work in one statement.
+- **Both claims first read the keys in flight** - the rows under a lease: as
+  many as the pods' slots and hand-off queues hold, some hundreds. With 50,000
+  rows under a lease, forced for the measurement, the class claim read 20,000
+  buffers and took 0.7 s; the claim without classes reads them the same way.
+
+**What it costs - measured** on a table of 5,000,000 relayed rows of seven
+days with 120,000 CONCURRENT rows open (10,000 keys of ten rows and 20,000
+rows without a key, in three classes), PostgreSQL 18.1, on a busy developer
+machine - compare each pair, not the absolute values:
+
+- **The four indexes** were built in 11 s together (3.3, 2.9, 2.9 and 1.9 s;
+  each build reads the whole table) and took 9 MB. The start that first
+  includes the changelog lasts that long.
+- **A row's life** - the append, the lease stamp and the booking, three
+  transactions - wrote 1.9-2.1 kB of write-ahead log without the class indexes
+  and 2.3-2.6 kB with them (15-30 % more): the row enters two of them at its
+  append and again at its lease. Its time, 1.1-1.6 ms a transaction without
+  and 1.3-1.6 ms with, stayed inside that machine's run-to-run spread.
+- **A claim of 8 rows** read 406 buffers in 3.1-4.4 ms, a claim of 100 rows
+  5,101 buffers in 14-20 ms. The claim without classes read 111 and 1,317
+  buffers in 0.7-1.1 and 2.1-3.6 ms - and was planned for every claim (7 ms
+  there), which the class claim is not once its plan is cached. The class
+  claim reads more because each of the three classes looks for a full claim
+  of its own before the rows are picked.
+- **Between two vacuums** both claims read the index entries of rows relayed
+  since. After 109,000 rows relayed with autovacuum switched off for the
+  measurement, the claim of 8 read 2,503 buffers in 18 ms (without classes:
+  521 in 4.6 ms); after a vacuum both were back at the figures above. A table
+  with a long relayed history reaches autovacuum's default threshold (a fifth
+  of the table) rarely - as for the claim without classes, a lower
+  `autovacuum_vacuum_scale_factor` on the `outbox` table keeps the claims
+  cheap.
+- **The claim is never compiled by PostgreSQL's JIT**: its estimated cost
+  stays far below `jit_above_cost` whatever the table's size (6,000-22,000
+  measured, against the default 100,000).
+
+The meters by class are in "Metrics"; `OutboxPriorityPlanIT` pins the plans of
+the claim and of the gauges by class - and that no statement of the relay
+without classes ever reads a class index - under custom and generic plans, on
+fresh statistics, on statistics taken while nothing was open and on a table
+never analysed.
 
 ### Named HTTP clients (`OutboxClientProfileResolver`)
 
@@ -1544,6 +1945,99 @@ The library is self-contained for consumer testing — no test-jar needed:
   lease, lane, backlog and onboarding ITs — the contracts above are pinned there, so a consumer gap
   is a red library build, not a discovery after the cut.
 
+### Upgrading to 1.13.0
+
+Two things change in the relay by themselves; the priority classes change
+nothing until a service switches them on.
+
+- **A receiver that hangs or fails slowly holds one CONCURRENT slot per pod**
+  ("A receiver that hangs or fails slowly"), for the library's HTTP publisher
+  by the address's origin. A deployment whose receivers answer sees nothing of
+  it. One whose receiver fails slowly sees that receiver's rows go out one at
+  a time per pod, the other receivers' rows no longer waiting behind them, and
+  a new gauge, `opentmf.outbox.receivers.limited`, above 0. A test that waits
+  for the fourth and later rows of a slow-failing receiver to be attempted
+  waits longer: switch the limit off there
+  (`opentmf.outbox.concurrent.slow-receiver.after-failures: 0`). A service's
+  own CONCURRENT publisher is covered once it names its receiver
+  (`OutboxPublisher.receiver`).
+- **A record too large for Kafka is parked at its first attempt** ("A record
+  too large for Kafka"), where it was retried through its whole budget.
+
+Three things to do, the third only for a service that wants the classes.
+
+**First: re-paste the ops OAS fragment.** A service that publishes the ops
+routes pastes `META-INF/openapi/opentmf-outbox-ops.oas.yaml` into its own OAS
+(see "OAS fragment"); take this version's text verbatim. It changes in 1.13.0:
+- `info.version`;
+- **one new property of `OutboxRow`: `priority`** - a string, `HIGH`, `NORMAL`
+  or `LOW`, or null; not required. The three lists and the inspect serve it on
+  every row, null for a row without a class, which is every row an earlier
+  version wrote. It is an addition to the service's own contract: a MINOR of
+  it.
+
+A service whose tests compare its served OAS with the fragment goes red until
+it re-pastes. A service without such a test serves a property its contract
+does not declare. A test that compares a served row's JSON exactly sees
+`"priority":null` at the end of it.
+
+**Second: regenerate a schema snapshot.** One changeset joins the library's
+changelog: `011-outbox-priority` (a column, `priority varchar(16)`, nullable,
+no default, no index). A service that keeps a copy of its schema, or a list of
+the changesets it expects, regenerates or extends it. A service that includes
+the changelog by reference gets the column at its next start. A service that
+runs the changelog out of band applies the one statement before the first
+1.13.0 pod starts - the start is refused without the column, naming the
+statement:
+
+```sql
+begin;
+set local lock_timeout = '5s';
+alter table outbox add column if not exists priority varchar(16);
+commit;
+```
+
+**The change is short at any size, but it waits for the table's lock**, behind
+every transaction that is open on the table, and every writer waits behind it
+meanwhile. The changeset gives that wait up after 5 seconds: the start fails,
+nothing is left behind, and the next start tries again. A start that keeps
+failing with a lock timeout has a long transaction (or a vacuum against
+wraparound) on the table to end first. The changesets of earlier versions that
+add columns - 003, 004, 007 and 009 - wait without a limit, and stay so: they
+are released. A service that comes from before 1.12.0 runs some of them at the
+same start.
+
+The column goes first and the pods roll after it. Pods of 1.12.0 keep relaying
+on the table with the column - **and may send a few rows twice as it
+arrives.** They do not use the column, but their claims and their booking read
+the whole row, and a pooled connection holds these statements prepared for the
+table without it. PostgreSQL refuses each such statement once per connection
+("cached plan must not change result type"): a claim that is refused runs
+again, but a booking refused behind a send that succeeded leaves the row to its
+lease, and it is sent once more, with the same idempotency key. Measured with a
+1.12.0 pod relaying 1,500 rows while the column was added: nine rows, one for
+each connection that had booked before, were sent twice; none was lost. The
+columns that came with 1.9.0 and 1.12.0 had the same exposure (by reading, not
+measured). **Roll at a low backlog.**
+
+**Third, only to use the classes:** give rows a class at append
+(`OutboxAppend.withPriority`), include
+`db/changelog/opentmf-outbox-priority.sql` and set
+`opentmf.outbox.priority.enabled: true` - "Priority classes" has the steps,
+what the relay does then and what it does not. The indexes are built
+`CONCURRENTLY` at the start that first includes the file, and that start lasts
+as long as the build: with a large table give the start-up probe the time, or
+build them while the service runs ("On a large table, without a build at a
+start" under "Priority classes").
+The indexes hold open CONCURRENT rows only, so they stay small; their build
+still reads the whole table, as every index build does.
+
+API: `OutboxAppend` has one more component, `priority`, and keeps its
+nine-argument constructor; `OutboxRowView` has one more component, `priority`,
+and keeps its nineteen-argument constructor. Code that builds either with the
+old arguments compiles and runs unchanged; code that DESTRUCTURES either record
+in a pattern names one more component.
+
 ### Upgrading to 1.12.0
 
 **First: one behaviour changes by default, and one property switches it
@@ -1635,8 +2129,14 @@ until it regenerates or extends it with these two.
        the next start drops it and builds it again.
      - **A start-up probe shorter than the build kills the pod mid-build,
        leaves an INVALID index, and every restart builds again.** With millions
-       of rows, either give the start-up probe the time, or apply the two
-       statements out of band first (next point).
+       of rows, either give the start-up probe the time, or build the index
+       before the upgrade, while the old version runs: `create index
+       concurrently ix_outbox_aggregate on outbox (aggregate_type,
+       aggregate_id, id);`, outside a transaction (the changeset's comment on
+       the index is then not set; it only describes it). **Corrected in 1.13.0:** that
+       holds for an upgrade straight to 1.13.0 or later, whose changeset leaves
+       a valid index of these columns as it is. The changeset of 1.12.0 itself
+       drops it and builds it again at the start, whoever built it.
      - What is measured and what is not: the times above were measured on one
        machine and no test asserts them. A build while other pods append, and a
        build behind a long open transaction, are not tested.
@@ -1800,8 +2300,8 @@ Quality gates on this repo:
   `SONAR_TOKEN` environment variable, never as `-Dsonar.token=` on a command line (it shows
   in the process list and in any log that echoes the command).
 - **Snapshot normalization is off** (`.mvn/maven.config`:
-  `-Daether.artifactResolver.snapshotNormalization=false`, Maven 3.9.x - the enforcer's
-  range). A resolved timestamped snapshot stays its own file instead of being copied over the
+  `-Daether.artifactResolver.snapshotNormalization=false`, Maven 3.10.2 or a later 3.10.x - the
+  enforcer's range). A resolved timestamped snapshot stays its own file instead of being copied over the
   shared `<artifactId>-<base>-SNAPSHOT.jar`, which a second build beside this one would
   rewrite under the first one's running JVM. The enforcer stops every build at `validate`
   when the line is missing or overridden.
@@ -1831,9 +2331,9 @@ Quality gates on this repo:
   and tests nothing. The gate above (unit tests, every IT execution, JaCoCo,
   local SonarQube) is run locally before every merge and cut.
 - **The invariants suite (1.9.0)** — `org.opentmf.outboxinvariants`, under
-  failsafe in the `invariants` profile. 39 scenarios in nine classes (A lanes, B leases,
+  failsafe in the `invariants` profile. 60 scenarios in eleven classes (A lanes, B leases,
   C policies, D database, E Kafka, F HTTP, G lifecycle, H ops, K production
-  shapes) drive two or three real pods (`PodApp`, a consumer-shaped
+  shapes and key runs, P priority classes) drive two or three real pods (`PodApp`, a consumer-shaped
   application; a child JVM for SIGKILL), PostgreSQL behind Toxiproxy (outages)
   and a real broker (paused), with a scripted receiver per destination prefix.
   Every scenario ends by driving the relay to quiescence and checking six
@@ -1843,13 +2343,18 @@ Quality gates on this repo:
   flight); I3 no starvation (no row waits longer than a sweep plus its lease
   while some pod has a free slot); I4 the gauges and counters equal the table;
   I5 no thread dies and every relay thread still runs a task; I6 no live lease
-  after quiescence, holds and parks justified. Findings are collected, never
+  after quiescence, holds and parks justified. I3 reads a pod's busy slots from
+  the scripted receiver, which knows the pod of every send; a send to a real
+  HTTP receiver (the F scenarios) does not name its pod on the wire, so I3 does
+  not see the slots such sends hold - the two F6 cases of a slow receiver and
+  the degraded one skip I3 and measure the waits of a healthy receiver's rows
+  themselves. Findings are collected, never
   the first only, and written to `target/invariants-report.tsv`; a scenario's
   seed is printed (`-Dit.seed=` re-runs it). Run one class or scenario with
   `-Dit.test=LeasesIT#b4*`; B5 with `-Dit.clock-corrected=false` shows the
   1.8.0 clock.
 - PIT (`mvn -Pmutation test-compile org.pitest:pitest-maven:mutationCoverage`)
-  on pitest-maven 1.30.2 with pitest-junit5-plugin 1.2.3, without incremental history:
+  on pitest-maven 1.31.1 with pitest-junit5-plugin 1.2.3, without incremental history:
   from 1.20 history needs the commercial arcmutate plugin, so every run is a full run.
   No mutation threshold: survivor review is the unit of work.
 
@@ -1890,13 +2395,18 @@ Accepted survivors, each reviewed:
 | `OutboxRelayWorker` | removed `setSendingSince(null)` on the detached mirror, the cancelled release and the failure booking | Equivalent: every claim's stamp clears the column, and a lapse is counted only on a row that carries a lease AND the mark - every booking clears the lease |
 | `OutboxRelayWorker.book` / `giveBackStranded` | removed `addSuppressed`; the released count | Forensics- and log-only |
 | `OutboxRelay.start` / `stop`, `OutboxRelayWorker.send` | removed the send heartbeat's wiring (`onBeat`, `start`, `stop`, `started`, `finished`) | The heartbeat's own tests use it directly; the wiring is the invariants suite's (B1, B4, K1 assert renewals, the bound and the give-back) - PIT runs unit tests only |
+| `OutboxRelay.start` | removed `passQueued.set(false)` / `orderedDue.set(true)` of a second start | Bounded by the first sweep, which claims both lanes whatever the two flags say; only a restart's first nudges are at stake |
+| `OutboxRelay.stop` / `relayThreadAlive` | removed the wait for the grace; the join's end computed backwards; the negated "still running" check and the relay thread's name in it | Shutdown timing and log-only: the leases of a send cut short lapse, and the row is redelivered |
 | `OutboxRelayWorker.renew` | a lapsed ORDERED row's `return true` → `false` | Harmless: the booking then renews the NEXT row one turn early - nothing is sent out of turn, and the lapsed row is still counted, never sent |
 | `OutboxSendHeartbeat.finished` | removed `unlock` | Equivalent: a finished row leaves the sending set and is never locked by the heartbeat again |
 | `OutboxHttpClients` | the Jetty and Reactor branches (no coverage); the clients' read timeouts; `present` → false | Neither client is on the unit-test classpath, by design; Apache's (picked here since 1.12.0) and the JDK's connect timeouts are the stalled-connect cells of `OutboxHttpClientsTests`, their read timeouts the suite's F4 on both clients |
+| `OutboxSlowReceivers` (1.13.0) | `succeeded` / `failedFast` / `widened` / `endUnlessHeardSince` returning true; `failed`'s `failures > 0` boundary | Log-only: the return value decides the WARN line and a recount of the gauge, which counts the same receivers again. `widened` also starts a limited receiver's run of slow failures over, which nothing reads before the limit ends, and its end starts the run over too |
+| `OutboxSlowReceivers` (1.13.0) | `heardSince` / `endUnlessHeardSince` `>` vs `>=`; `forgetTheSilent` `<=` vs `<` | Equivalent: the two differ only when a receiver was heard of at the very nanosecond the silence ends, or with exactly 1,000 receivers kept |
 
-`NO_COVERAGE` entries (the Kafka publisher bean method) are exercised by the
-Testcontainers ITs, which the posture deliberately keeps out of PIT (unit tests
-only); the other auto-configuration bean methods are covered by
+`NO_COVERAGE` entries (the Kafka publisher bean method, the lambda of the Kafka publisher's
+transactional send) are exercised by the Testcontainers ITs, which the posture deliberately
+keeps out of PIT (unit tests only) - so is the whole of `OutboxSchemaCheck`, whose every refusal
+`OutboxSchemaCheckIT` asserts against a real database; the other auto-configuration bean methods are covered by
 `KafkaLessStartupTests` since 1.2.1, and the ops controller's mutants are all
 killed by `OutboxOpsRoutingTests` since 1.7.0.
 

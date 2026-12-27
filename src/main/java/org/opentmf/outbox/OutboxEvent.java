@@ -1,12 +1,16 @@
 package org.opentmf.outbox;
 
 import jakarta.persistence.Column;
+import jakarta.persistence.ColumnResult;
+import jakarta.persistence.Convert;
 import jakarta.persistence.Entity;
+import jakarta.persistence.EntityResult;
 import jakarta.persistence.EnumType;
 import jakarta.persistence.Enumerated;
 import jakarta.persistence.GeneratedValue;
 import jakarta.persistence.GenerationType;
 import jakarta.persistence.Id;
+import jakarta.persistence.SqlResultSetMapping;
 import jakarta.persistence.Table;
 import java.time.OffsetDateTime;
 import java.util.UUID;
@@ -17,6 +21,7 @@ import org.hibernate.annotations.JdbcTypeCode;
 import org.hibernate.annotations.DynamicUpdate;
 import org.hibernate.type.SqlTypes;
 import org.opentmf.outbox.OutboxPublisher.Lane;
+import org.opentmf.outbox.internal.OutboxPriorityConverter;
 
 /**
  * One outbox row — an effect frozen at commit time, delivered at-least-once by the relay.
@@ -41,6 +46,24 @@ import org.opentmf.outbox.OutboxPublisher.Lane;
 @DynamicInsert
 @DynamicUpdate
 @Table(name = "outbox")
+// the relay's claim by priority class (1.13.0): the row, then what the claim says of it
+@SqlResultSetMapping(
+    name = "OutboxEvent.priorityClaim",
+    entities = @EntityResult(entityClass = OutboxEvent.class),
+    columns = {
+      @ColumnResult(name = "claim_walk", type = Integer.class),
+      @ColumnResult(name = "claim_pos", type = Long.class),
+      @ColumnResult(name = "claim_key_pos", type = Integer.class),
+      @ColumnResult(name = "claim_until_1", type = String.class),
+      @ColumnResult(name = "claim_until_2", type = String.class),
+      @ColumnResult(name = "claim_until_3", type = String.class),
+      @ColumnResult(name = "claim_key_1", type = String.class),
+      @ColumnResult(name = "claim_key_2", type = String.class),
+      @ColumnResult(name = "claim_key_3", type = String.class),
+      @ColumnResult(name = "claim_id_1", type = Long.class),
+      @ColumnResult(name = "claim_id_2", type = Long.class),
+      @ColumnResult(name = "claim_id_3", type = Long.class)
+    })
 public class OutboxEvent {
 
   /** Own identity — DB identity column; the relay publishes in {@code id} order. */
@@ -181,4 +204,14 @@ public class OutboxEvent {
    */
   @Column(updatable = false)
   private UUID keyToken;
+
+  /**
+   * The row's priority class (1.13.0), given at append and frozen; null = none given, and the row
+   * is served as {@link OutboxPriority#NORMAL}. Read by the CONCURRENT lane's claim while {@code
+   * opentmf.outbox.priority.enabled} is {@code true}; stored and ignored otherwise. Never on the
+   * wire: a publisher or booking hook that appends a follow-up row copies it there itself.
+   */
+  @Convert(converter = OutboxPriorityConverter.class)
+  @Column(updatable = false, length = 16)
+  private OutboxPriority priority;
 }

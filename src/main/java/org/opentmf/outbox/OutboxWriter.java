@@ -171,6 +171,7 @@ public class OutboxWriter {
     event.setNextAttemptOn(now);
     event.setReleaseAt(request.releaseAt());
     event.setReference(request.reference());
+    event.setPriority(request.priority()); // stored as given; null = none (1.13.0)
     event.setKeyToken(UUID.randomUUID()); // the row's own part of its idempotency key (1.12.0)
     OutboxLaneStamper stamper = laneStamper.get();
     if (stamper != null) {

@@ -15,7 +15,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import org.junit.jupiter.api.MethodOrderer;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestMethodOrder;
 import org.opentmf.outbox.OutboxEvent;
 import org.opentmf.outbox.OutboxPublisher;
 import org.opentmf.outbox.OutboxTestApplication;
@@ -53,6 +55,8 @@ import org.testcontainers.postgresql.PostgreSQLContainer;
       "opentmf.outbox.sweep-interval=1h"
     })
 @DirtiesContext
+// the first cell reads the whole log, so it runs first
+@TestMethodOrder(MethodOrderer.MethodName.class)
 class OutboxLaneBookingStatementsIT {
 
   @Container
@@ -201,5 +205,74 @@ class OutboxLaneBookingStatementsIT {
     List<String> all = sessions.values().stream().flatMap(List::stream).toList();
     assertThat(all).filteredOn(s -> s.startsWith("select k.ordering_key from unnest")).hasSize(1);
     assertThat(all).filteredOn(s -> s.startsWith("update outbox set claimed_until")).hasSize(1);
+  }
+
+  /**
+   * Every statement logged after the one that holds {@code marker}, each with all its lines (a
+   * statement's further lines follow its first one without a prefix).
+   */
+  private static List<String> statementsAfter(String marker) {
+    List<String> statements = new ArrayList<>();
+    StringBuilder current = null;
+    boolean marked = false;
+    for (String line : POSTGRES.getLogs().split("\n")) {
+      Matcher statement = STATEMENT.matcher(line.strip());
+      boolean further = current != null && line.startsWith("\t");
+      if (further) {
+        current.append('\n').append(line.strip());
+        continue;
+      }
+      if (current != null) {
+        if (marked) {
+          statements.add(current.toString());
+        }
+        marked = marked || current.indexOf(marker) >= 0;
+        current = null;
+      }
+      if (statement.matches()) {
+        current = new StringBuilder(statement.group(2).strip());
+      }
+    }
+    if (current != null && marked) {
+      statements.add(current.toString());
+    }
+    assertThat(marked).as("the marker %s is in the log", marker).isTrue();
+    return statements;
+  }
+
+  /**
+   * The priority classes are OFF here - the default. Rows that carry a class are relayed by the
+   * statements that know of none: of everything PostgreSQL logged from this test's start, the one
+   * statement that names the column is the test's own insert. The claim, the key locks, the stamp
+   * and the booking read no class, so a service that does not switch the classes on runs what it
+   * ran before they existed.
+   */
+  @Test
+  void withTheClassesOff_noStatementOfTheRelayNamesTheClass() throws Exception {
+    try (Connection c = direct();
+        Statement st = c.createStatement()) {
+      st.execute("select 'classes-off-cell begins'");
+      st.execute(
+          """
+          insert into outbox (aggregate_type, aggregate_id, event_type, destination, payload,
+            created_on, attempts, next_attempt_on, lane, ordering_key, priority)
+          select 'stmt', 'class-' || g, 'e', 'stmt:topic', '{}', now(), 0,
+            now() - interval '1 second', 'CONCURRENT', 'class-' || g,
+            case g % 3 when 0 then 'HIGH' when 1 then 'LOW' end
+          from generate_series(1, 6) g\
+          """);
+    }
+
+    worker.relayBatch(false);
+    await().atMost(Duration.ofSeconds(10)).until(() -> pending() == 0);
+
+    List<String> logged = statementsAfter("classes-off-cell begins");
+    assertThat(logged).filteredOn(s -> s.startsWith("with recursive")).isNotEmpty(); // it claimed
+    assertThat(logged).filteredOn(s -> s.startsWith("with booked as")).hasSize(6);
+    assertThat(logged)
+        .filteredOn(s -> s.contains("priority"))
+        .as("the statements that name the class")
+        .singleElement()
+        .satisfies(own -> assertThat(own).startsWith("insert into outbox (aggregate_type"));
   }
 }

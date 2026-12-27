@@ -66,15 +66,19 @@ public class OutboxAutoConfiguration {
   static final String SCHEMA_CHECK = "outboxSchemaCheck";
 
   /**
-   * Refuses the start when the library's newest changeset has not been applied (1.12.0): after
+   * Refuses the start when the library's newest changeset has not been applied (1.12.0), or when
+   * the priority classes are switched on without their indexes (1.13.0): after
    * the database initialisation (Liquibase applies the included changelog first), before the
    * EntityManagerFactory - see {@link OutboxSchemaCheck}. No single DataSource: nothing to check.
    */
   @Bean(SCHEMA_CHECK)
   @DependsOnDatabaseInitialization
-  OutboxSchemaCheck outboxSchemaCheck(ObjectProvider<DataSource> dataSource) {
+  OutboxSchemaCheck outboxSchemaCheck(
+      ObjectProvider<DataSource> dataSource, OutboxProperties properties) {
     DataSource unique = dataSource.getIfUnique();
-    return unique == null ? null : OutboxSchemaCheck.check(unique);
+    return unique == null
+        ? null
+        : OutboxSchemaCheck.check(unique, properties.getPriority().isEnabled());
   }
 
   /** The EntityManagerFactory starts after the schema check, so its error is the one shown. */
@@ -124,8 +128,12 @@ public class OutboxAutoConfiguration {
   }
 
   @Bean
-  OutboxLaneStamper outboxLaneStamper(OutboxPublisherRouter router) {
-    return new OutboxLaneStamper(router);
+  OutboxLaneStamper outboxLaneStamper(OutboxPublisherRouter router, OutboxProperties properties) {
+    OutboxLaneStamper stamper = new OutboxLaneStamper(router);
+    if (properties.getPriority().isEnabled()) {
+      stamper.priorityClassesRead(); // one WARN when a row with a class rides ORDERED
+    }
+    return stamper;
   }
 
   @Bean
@@ -149,6 +157,9 @@ public class OutboxAutoConfiguration {
             properties.getMetricsRefresh(),
             clock);
     metrics.shutdownJoin(properties.getShutdownJoin());
+    if (properties.getPriority().isEnabled()) {
+      metrics.byPriorityClass(); // the meters by class exist only with the classes switched on
+    }
     return metrics;
   }
 

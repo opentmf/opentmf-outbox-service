@@ -208,4 +208,64 @@ class HttpOutboxPublisherTests {
     assertThat(publisher.lane(row)).isEqualTo(OutboxPublisher.Lane.CONCURRENT);
     assertThat(publisher.orderingKey(row)).isEqualTo("https://hub/cb");
   }
+
+  /**
+   * The slow-receiver limit's name of an HTTP row (1.13.0): the address's origin - one host that
+   * hangs is one receiver whatever the paths its rows go to.
+   */
+  @Test
+  void anHttpRowsReceiver_isItsAddressesOrigin() {
+    HttpOutboxPublisher publisher =
+        new HttpOutboxPublisher(RestClient.create(), null, new ObjectMapper(), "svc");
+
+    assertThat(publisher.receiver(event("https://hub.example:8443/cb/42?x=1", null)))
+        .isEqualTo("https://hub.example:8443");
+    assertThat(publisher.receiver(event("https://hub.example:8443/other", null)))
+        .isEqualTo("https://hub.example:8443");
+    assertThat(publisher.receiver(event("https://other.example/cb/42", null)))
+        .isEqualTo("https://other.example");
+  }
+
+  @Test
+  void anOrigin_isSchemeHostAndPort_lowerCase_withoutUserInfoPathQueryOrFragment() {
+    assertThat(HttpOutboxPublisher.origin("http://h")).isEqualTo("http://h");
+    assertThat(HttpOutboxPublisher.origin("http://h/")).isEqualTo("http://h");
+    assertThat(HttpOutboxPublisher.origin("http://h:8080/a/b")).isEqualTo("http://h:8080");
+    assertThat(HttpOutboxPublisher.origin("http://h?x=1")).isEqualTo("http://h");
+    assertThat(HttpOutboxPublisher.origin("http://h#top")).isEqualTo("http://h");
+    assertThat(HttpOutboxPublisher.origin("HTTPS://Hub.Example/Cb"))
+        .isEqualTo("https://hub.example");
+    assertThat(HttpOutboxPublisher.origin("http://[::1]:9090/x")).isEqualTo("http://[::1]:9090");
+    // the user info never reaches a log line
+    assertThat(HttpOutboxPublisher.origin("https://user:secret@hub.example:8443/cb"))
+        .isEqualTo("https://hub.example:8443");
+    assertThat(HttpOutboxPublisher.origin("http://@h/x")).isEqualTo("http://h");
+    // an at sign in the path is the path's
+    assertThat(HttpOutboxPublisher.origin("https://hub.example/cb/a@b"))
+        .isEqualTo("https://hub.example");
+    assertThat(HttpOutboxPublisher.origin("http://h/@x")).isEqualTo("http://h");
+  }
+
+  /** One host is one receiver, whether an address names its scheme's default port or not. */
+  @Test
+  void anOrigin_leavesItsSchemesDefaultPortOut() {
+    assertThat(HttpOutboxPublisher.origin("https://hub.example:443/cb"))
+        .isEqualTo("https://hub.example");
+    assertThat(HttpOutboxPublisher.origin("HTTP://hub.example:80")).isEqualTo("http://hub.example");
+    assertThat(HttpOutboxPublisher.origin("http://[::1]:80/x")).isEqualTo("http://[::1]");
+    // the other scheme's default, and a port that only ends like one
+    assertThat(HttpOutboxPublisher.origin("http://h:443")).isEqualTo("http://h:443");
+    assertThat(HttpOutboxPublisher.origin("https://h:80")).isEqualTo("https://h:80");
+    assertThat(HttpOutboxPublisher.origin("https://h:8443")).isEqualTo("https://h:8443");
+    assertThat(HttpOutboxPublisher.origin("http://h:8080")).isEqualTo("http://h:8080");
+  }
+
+  @Test
+  void anAddressWithoutAnAuthority_hasNoOrigin() {
+    assertThat(HttpOutboxPublisher.origin("http:///path")).isNull();
+    assertThat(HttpOutboxPublisher.origin("http://")).isNull();
+    assertThat(HttpOutboxPublisher.origin("comm.delivery.v1")).isNull();
+    assertThat(HttpOutboxPublisher.origin("://h")).isNull();
+    assertThat(HttpOutboxPublisher.origin("https://user@/path")).isNull();
+  }
 }

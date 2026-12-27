@@ -3,9 +3,11 @@ package org.opentmf.outbox.internal;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Timer;
 import jakarta.annotation.PreDestroy;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.EnumMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -13,9 +15,13 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import lombok.extern.slf4j.Slf4j;
+import org.opentmf.outbox.OutboxPriority;
 import org.opentmf.outbox.OutboxPublisher.Lane;
+import org.opentmf.outbox.internal.OutboxEventRepository.ClassCounts;
+import org.opentmf.outbox.internal.OutboxEventRepository.ClassSince;
 import org.opentmf.outbox.internal.OutboxEventRepository.LaneCounts;
 import org.opentmf.outbox.internal.OutboxEventRepository.LaneSince;
 import org.springframework.context.SmartLifecycle;
@@ -46,6 +52,10 @@ import org.springframework.context.event.EventListener;
  *       claims of the transport's rows are paused after failed sends in a row (1.11.0, {@code
  *       claim-pause}), else 0 - read in this pod, no database; one series per transport a
  *       publisher names, from its first pause; alert when it stays 1
+ *   <li>{@code opentmf.outbox.receivers.limited} - gauge, how many receivers this pod holds to
+ *       one CONCURRENT send slot after sends in a row that failed slowly (1.13.0, {@code
+ *       concurrent.slow-receiver}) - read in this pod, no database; 0 while every receiver
+ *       answers; alert when it stays above 0
  *   <li>{@code opentmf.outbox.relay.running} - gauge, 1 while this pod's relay runs, else 0 - read
  *       in this pod, no database; alert when it reads 0 in a running service (1.12.0: a relay that
  *       was stopped and is not running again)
@@ -76,6 +86,9 @@ class OutboxMetrics implements SmartLifecycle {
   static final String RELAY_LAG = "opentmf.outbox.relay-lag";
   static final String METRICS_AGE = "opentmf.outbox.metrics-age";
   static final String CLAIMS_PAUSED = "opentmf.outbox.claims.paused";
+  private static final String SECONDS = "seconds";
+
+  static final String RECEIVERS_LIMITED = "opentmf.outbox.receivers.limited";
   static final String RELAY_RUNNING = "opentmf.outbox.relay.running";
   static final String RELAYED = "opentmf.outbox.relayed";
   static final String DROPPED = "opentmf.outbox.dropped";
@@ -85,6 +98,16 @@ class OutboxMetrics implements SmartLifecycle {
   static final String TAG_LANE = "lane";
   static final String TAG_TRANSPORT = "transport";
   static final String TAG_STATE = "state";
+
+  /** The meters by priority class (1.13.0): there only with the classes switched on. */
+  static final String PRIORITY_PENDING = "opentmf.outbox.priority.pending";
+
+  static final String PRIORITY_PARKED = "opentmf.outbox.priority.parked";
+  static final String PRIORITY_IN_FLIGHT = "opentmf.outbox.priority.in-flight";
+  static final String PRIORITY_RELAY_LAG = "opentmf.outbox.priority.relay-lag";
+  static final String PRIORITY_RELAYED = "opentmf.outbox.priority.relayed";
+  static final String PRIORITY_WAIT = "opentmf.outbox.priority.wait";
+  static final String TAG_PRIORITY = "priority";
 
   /** One lane's last values; {@code null} instant = no open row in the lane. */
   record LaneValues(double pending, double parked, double inFlight, Instant openSince) {
@@ -105,6 +128,15 @@ class OutboxMetrics implements SmartLifecycle {
     }
   }
 
+  /**
+   * The last values of the three priority classes, by class; {@code null} = not known (no
+   * successful refresh yet, or the last one failed): every class gauge reads NaN.
+   */
+  private final AtomicReference<Map<OutboxPriority, LaneValues>> classes = new AtomicReference<>();
+
+  /** Whether the classes are switched on: their meters exist, and a refresh reads them too. */
+  private volatile boolean byClass;
+
   private final MeterRegistry registry;
   private final OutboxEventRepository repository;
   private final Duration refreshEvery;
@@ -112,6 +144,7 @@ class OutboxMetrics implements SmartLifecycle {
   private final AtomicReference<Snapshot> snapshot = new AtomicReference<>(Snapshot.NONE);
   private final AtomicReference<Instant> lastRefreshed = new AtomicReference<>();
   private final Map<String, AtomicBoolean> claimsPaused = new ConcurrentHashMap<>();
+  private final AtomicInteger receiversLimited = new AtomicInteger();
   private final AtomicReference<ScheduledExecutorService> refresher = new AtomicReference<>();
 
   /** NEW until the first start or stop; STOPPED between runs; DESTROYED for good. */
@@ -156,17 +189,75 @@ class OutboxMetrics implements SmartLifecycle {
           .register(registry);
       Gauge.builder(RELAY_LAG, this, m -> m.relayLagSeconds(lane))
           .tag(TAG_LANE, tag)
-          .baseUnit("seconds")
+          .baseUnit(SECONDS)
           .description("How long the lane's oldest released pending row has been deliverable")
           .register(registry);
     }
     Gauge.builder(METRICS_AGE, this, OutboxMetrics::metricsAgeSeconds)
-        .baseUnit("seconds")
+        .baseUnit(SECONDS)
         .description("Seconds since the outbox gauges were last refreshed successfully")
+        .register(registry);
+    Gauge.builder(RECEIVERS_LIMITED, receiversLimited, AtomicInteger::get)
+        .description(
+            "Receivers this pod holds to one CONCURRENT send slot after slow failures in a row")
         .register(registry);
     for (String rowState : new String[] {OutboxPruned.RELAYED, OutboxPruned.CANCELLED}) {
       pruned(rowState); // both series from the start: a dashboard reads 0, not "no data"
     }
+  }
+
+  /**
+   * Switches the meters BY PRIORITY CLASS on ({@code opentmf.outbox.priority.enabled}, 1.13.0):
+   * four gauges, a counter and a timer per class, tagged {@code priority} = {@code high}, {@code
+   * normal}, {@code low}. They count the CONCURRENT lane's rows only - the lane the classes are
+   * read on - each row in its OWN class, so they are never the whole table; the meters by lane
+   * keep their names, tags and values. Every series is there from the start: a dashboard reads 0,
+   * not "no data".
+   */
+  void byPriorityClass() {
+    byClass = true;
+    for (OutboxPriority priority : OutboxPriority.values()) {
+      String tag = priorityTag(priority);
+      Gauge.builder(PRIORITY_PENDING, this, m -> m.ofClass(priority).pending())
+          .tag(TAG_PRIORITY, tag)
+          .description(
+              "CONCURRENT outbox rows of the class not yet relayed nor cancelled (parked and"
+                  + " in-flight included)")
+          .register(registry);
+      Gauge.builder(PRIORITY_PARKED, this, m -> m.ofClass(priority).parked())
+          .tag(TAG_PRIORITY, tag)
+          .description("CONCURRENT outbox rows of the class parked")
+          .register(registry);
+      Gauge.builder(PRIORITY_IN_FLIGHT, this, m -> m.ofClass(priority).inFlight())
+          .tag(TAG_PRIORITY, tag)
+          .description("CONCURRENT outbox rows of the class under a live lease, not booked yet")
+          .register(registry);
+      Gauge.builder(PRIORITY_RELAY_LAG, this, m -> m.relayLagSeconds(priority))
+          .tag(TAG_PRIORITY, tag)
+          .baseUnit(SECONDS)
+          .description(
+              "How long the class's oldest pending CONCURRENT row that is not parked has been"
+                  + " deliverable - it grows while the class is not served")
+          .register(registry);
+      relayedOfClass(priority);
+      waitOfClass(priority);
+    }
+  }
+
+  private Counter relayedOfClass(OutboxPriority priority) {
+    return Counter.builder(PRIORITY_RELAYED)
+        .tag(TAG_PRIORITY, priorityTag(priority))
+        .description("CONCURRENT outbox rows of the class relayed")
+        .register(registry);
+  }
+
+  private Timer waitOfClass(OutboxPriority priority) {
+    return Timer.builder(PRIORITY_WAIT)
+        .tag(TAG_PRIORITY, priorityTag(priority))
+        .description(
+            "From the instant a CONCURRENT row of the class became deliverable to the start of the"
+                + " send that relayed it, for rows relayed at their first attempt")
+        .register(registry);
   }
 
   /** How long a stop waits for a refresh in flight ({@code shutdown-join}). */
@@ -288,11 +379,49 @@ class OutboxMetrics implements SmartLifecycle {
                   parked.getConcurrent(),
                   inFlight.getConcurrent(),
                   openSince.getConcurrent())));
+      classes.set(byClass ? readClasses() : null);
       lastRefreshed.set(Instant.now());
     } catch (RuntimeException ex) {
       snapshot.set(Snapshot.NONE);
+      classes.set(null);
       log.warn("Outbox gauges not refreshed - they read NaN until the next refresh", ex);
     }
+  }
+
+  /** The three classes' values, read as the lanes' are: four bounded statements. */
+  private Map<OutboxPriority, LaneValues> readClasses() {
+    ClassCounts parked = repository.countParkedByClass();
+    ClassCounts openNotParked = repository.countOpenNotParkedByClass();
+    ClassCounts inFlight = repository.countInFlightByClass(clock.now());
+    ClassSince openSince = repository.findOldestOpenSinceByClass();
+    Map<OutboxPriority, LaneValues> values = new EnumMap<>(OutboxPriority.class);
+    values.put(
+        OutboxPriority.HIGH,
+        new LaneValues(
+            (double) openNotParked.getHigh() + parked.getHigh(),
+            parked.getHigh(),
+            inFlight.getHigh(),
+            openSince.getHigh()));
+    values.put(
+        OutboxPriority.NORMAL,
+        new LaneValues(
+            (double) openNotParked.getNormal() + parked.getNormal(),
+            parked.getNormal(),
+            inFlight.getNormal(),
+            openSince.getNormal()));
+    values.put(
+        OutboxPriority.LOW,
+        new LaneValues(
+            (double) openNotParked.getLow() + parked.getLow(),
+            parked.getLow(),
+            inFlight.getLow(),
+            openSince.getLow()));
+    return values;
+  }
+
+  private LaneValues ofClass(OutboxPriority priority) {
+    Map<OutboxPriority, LaneValues> last = classes.get();
+    return last == null ? LaneValues.UNKNOWN : last.get(priority);
   }
 
   /**
@@ -314,6 +443,11 @@ class OutboxMetrics implements SmartLifecycle {
         .set(paused);
   }
 
+  /** How many receivers this pod limits to one send slot now (the slow-receiver limit, 1.13.0). */
+  public void receiversLimited(int receivers) {
+    receiversLimited.set(receivers);
+  }
+
   /** Books one DROP exhaustion: the per-destination dropped counter (never the relayed one). */
   public void recordDropped(String destination) {
     registry.counter(DROPPED, TAG_DESTINATION, destination).increment();
@@ -323,6 +457,25 @@ class OutboxMetrics implements SmartLifecycle {
   public void recordRelayed(String destination, int attempts) {
     registry.counter(RELAYED, TAG_DESTINATION, destination).increment();
     registry.summary(ATTEMPTS).record(attempts);
+  }
+
+  /**
+   * Books one relayed CONCURRENT row on its class's counter (1.13.0) - nothing while the classes
+   * are switched off - and, for a row relayed at its first attempt, how long it had been
+   * deliverable when the send that relayed it started.
+   *
+   * @param priority the row's own class; null is NORMAL
+   * @param waited null for a row that was sent before: its wait is its backoff's, not the class's
+   */
+  public void recordRelayedOfClass(OutboxPriority priority, Duration waited) {
+    if (!byClass) {
+      return;
+    }
+    OutboxPriority own = priority == null ? OutboxPriority.NORMAL : priority;
+    relayedOfClass(own).increment();
+    if (waited != null) {
+      waitOfClass(own).record(waited.isNegative() ? Duration.ZERO : waited);
+    }
   }
 
   /** Books one committed prune batch: its rows, on the counter of their state (1.12.0). */
@@ -347,6 +500,27 @@ class OutboxMetrics implements SmartLifecycle {
   /** The {@code lane} tag value: {@code ordered} / {@code concurrent}. */
   static String laneTag(Lane lane) {
     return lane.name().toLowerCase(Locale.ROOT);
+  }
+
+  /** The {@code priority} tag value: {@code high} / {@code normal} / {@code low}. */
+  static String priorityTag(OutboxPriority priority) {
+    return priority.name().toLowerCase(Locale.ROOT);
+  }
+
+  /**
+   * Seconds since the class's oldest open CONCURRENT row that is not parked became deliverable,
+   * as of NOW; 0 when the class has none deliverable; NaN before the first refresh.
+   */
+  double relayLagSeconds(OutboxPriority priority) {
+    Map<OutboxPriority, LaneValues> last = classes.get();
+    if (last == null) {
+      return Double.NaN;
+    }
+    Instant since = last.get(priority).openSince();
+    if (since == null) {
+      return 0d;
+    }
+    return Math.max(0d, Duration.between(since, clock.instant()).toMillis() / 1000d);
   }
 
   /**

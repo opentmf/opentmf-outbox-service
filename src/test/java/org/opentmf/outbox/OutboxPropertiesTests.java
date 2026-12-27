@@ -2,6 +2,7 @@ package org.opentmf.outbox;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import jakarta.validation.ConstraintViolation;
 import jakarta.validation.Validation;
 import jakarta.validation.Validator;
 import java.time.Duration;
@@ -164,5 +165,91 @@ class OutboxPropertiesTests {
     OutboxProperties noTimeout = new OutboxProperties();
     noTimeout.setSendTimeout(null);
     assertThat(noTimeout.isOrderedLeaseLongerThanSendTimeout()).isTrue();
+  }
+
+  /** The priority classes are off, and their shares leave the highest class most of a claim. */
+  @Test
+  void thePriorityClasses_areOffByDefault_withSharesOfTwentyAndTenPercent() {
+    OutboxProperties properties = new OutboxProperties();
+
+    assertThat(properties.getPriority().isEnabled()).isFalse();
+    assertThat(properties.getPriority().getReservedShare().getNormal()).isEqualTo(20);
+    assertThat(properties.getPriority().getReservedShare().getLow()).isEqualTo(10);
+    assertThat(VALIDATOR.validate(properties)).isEmpty();
+  }
+
+  @Test
+  void reservedSharesThatLeaveTheHighestClassNothing_areRefused() {
+    OutboxProperties properties = new OutboxProperties();
+    properties.getPriority().getReservedShare().setNormal(60);
+    properties.getPriority().getReservedShare().setLow(40);
+
+    assertThat(VALIDATOR.validate(properties))
+        .singleElement()
+        .satisfies(
+            violation ->
+                assertThat(violation.getMessage())
+                    .contains("opentmf.outbox.priority.reserved-share.normal", "below 100"));
+
+    properties.getPriority().getReservedShare().setLow(39);
+    assertThat(VALIDATOR.validate(properties)).as("99 in all leaves one percent").isEmpty();
+  }
+
+  /** A share of nothing would let its class starve, which the shares exist to prevent. */
+  @Test
+  void aReservedShareOfZero_orOfTheWhole_isRefused() {
+    OutboxProperties properties = new OutboxProperties();
+    properties.getPriority().getReservedShare().setLow(0);
+    assertThat(VALIDATOR.validate(properties)).hasSize(1);
+
+    properties.getPriority().getReservedShare().setLow(10);
+    properties.getPriority().getReservedShare().setNormal(100);
+    assertThat(VALIDATOR.validate(properties)).hasSize(2); // above 99, and no room left
+  }
+
+  /** The slow-receiver limit (1.13.0): on by default, three slow failures, slow is over 1 s. */
+  @Test
+  void theSlowReceiverLimit_isOnByDefault_afterThreeFailuresSlowerThanASecond() {
+    OutboxProperties.SlowReceiver limit = new OutboxProperties().getConcurrent().getSlowReceiver();
+
+    assertThat(limit.getAfterFailures()).isEqualTo(3);
+    assertThat(limit.getSlowerThan()).isEqualTo(Duration.ofSeconds(1));
+    assertThat(VALIDATOR.validate(new OutboxProperties())).isEmpty();
+  }
+
+  @Test
+  void theSlowReceiverLimit_isSwitchedOffByZero_andRefusesANegativeCount() {
+    OutboxProperties properties = new OutboxProperties();
+    properties.getConcurrent().getSlowReceiver().setAfterFailures(0);
+    assertThat(VALIDATOR.validate(properties)).isEmpty();
+
+    properties.getConcurrent().getSlowReceiver().setAfterFailures(-1);
+
+    assertThat(VALIDATOR.validate(properties))
+        .extracting(violation -> violation.getPropertyPath().toString())
+        .containsExactly("concurrent.slowReceiver.afterFailures");
+  }
+
+  /** Zero would call every failure slow - and limit a receiver that only refuses at once. */
+  @ParameterizedTest
+  @CsvSource({"PT0S", "PT-1S"})
+  void aSlowerThanThatIsNotPositive_isRefused(Duration slowerThan) {
+    OutboxProperties properties = new OutboxProperties();
+    properties.getConcurrent().getSlowReceiver().setSlowerThan(slowerThan);
+
+    assertThat(VALIDATOR.validate(properties))
+        .extracting(ConstraintViolation::getMessage)
+        .containsExactly(
+            "opentmf.outbox.concurrent.slow-receiver.slower-than must be positive");
+  }
+
+  @Test
+  void aMissingSlowerThan_isItsOwnNotNullConstraints() {
+    OutboxProperties properties = new OutboxProperties();
+    properties.getConcurrent().getSlowReceiver().setSlowerThan(null);
+
+    assertThat(VALIDATOR.validate(properties))
+        .extracting(violation -> violation.getPropertyPath().toString())
+        .containsExactly("concurrent.slowReceiver.slowerThan");
   }
 }

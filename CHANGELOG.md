@@ -1,5 +1,162 @@
 # Changelog
 
+## 1.13.0 - 2026-12-25
+
+**For a service that adopts this version: paste the ops OAS fragment again.** It has one new
+property, `priority`, on `OutboxRow` - a string (`HIGH`, `NORMAL`, `LOW`) or null, not required.
+It is an addition to the service's own contract: a MINOR of it. And regenerate a schema snapshot:
+one changeset joins the changelog, `011-outbox-priority`. README "Upgrading to 1.13.0" has the
+steps. **Roll at a low backlog:** as the column arrives, a pod of 1.12.0 may send a few rows twice,
+at most one for each of its pooled connections, with the same idempotency key. The changeset
+waits 5 seconds at most for the table's lock; behind a longer transaction the start fails and the
+next one tries again.
+
+### Added
+
+- **A row can carry a priority class, and the relay can serve the classes with a reserved
+  share.** `OutboxAppend.withPriority(OutboxPriority)` gives a row its class - `HIGH`, `NORMAL` or
+  `LOW`; none is `NORMAL` - stored in the new nullable column `priority` (changeset
+  `011-outbox-priority`: no default, no rewrite, no index) and never changed.
+  **Off by default:** with `opentmf.outbox.priority.enabled=false` a class is stored and not read,
+  and the relay runs the claim statements of 1.12.0, their text unchanged - except while a
+  receiver is limited (below, on by default) or a transport paused: the claims then read past the
+  rows they leave with statements of their own. With it `true` the CONCURRENT lane's claim serves
+  `HIGH` first, then `NORMAL`, then `LOW`, and keeps `priority.reserved-share.normal` percent
+  (default 20) of the claimed rows for `NORMAL` and `priority.reserved-share.low` percent (default
+  10) for `LOW` while they have rows due - over consecutive claims, so a claim with room for one row
+  gives `LOW` every tenth row. No class starves under a standing flood of a more urgent one.
+  **The rows of one ordering key keep their order whatever their classes:** a key is served in the
+  turn of its most urgent due row, and what leaves is the key's first due row - an urgent row
+  brings the earlier rows of its key along and never passes them. The key locks, the re-check
+  across pods and the key's run are unchanged and read no class. Pods with the switch on, pods
+  with it off and pods of 1.12.0 keep every key's order together on one table.
+  **To switch on,** include the new opt-in changelog `db/changelog/opentmf-outbox-priority.sql`
+  after the library's own - four partial indexes over the open CONCURRENT rows, built
+  `CONCURRENTLY` - and set the property; with the switch on and an index missing or invalid the
+  start is refused, naming each. A service that does not switch on includes nothing and pays for
+  no index. A service with a large table may build the four itself while it runs and switch on at
+  a later start: README "Priority classes" has the steps and the statements, and over four valid
+  indexes the opt-in changelog is marked ran and rebuilds none. An index of the right name that
+  differs from the library's is named in one WARN at the start.
+  **Limits, all in README "Priority classes":** the CONCURRENT lane only - an ORDERED row is sent
+  in `id` order whatever its class (one WARN per pod says so; the library's Kafka publisher is
+  ORDERED unless `opentmf.outbox.kafka.lane=CONCURRENT`); the class orders the claims, so a row
+  already claimed is not overtaken and an urgent row still waits for the hand-off queue and a free
+  slot; the share counts rows, not send time; each pod keeps its own account of the shares; the
+  urgency and the shares hold only in the pods that have the switch on.
+  **Measured** on 5,000,000 relayed rows with 120,000 open: the four indexes built in 11 s and
+  took 9 MB; a row's append, lease and booking wrote 15-30 % more write-ahead log; a claim of 8
+  rows read 406 buffers in 3-5 ms (111 in about 1 ms without classes). `OutboxPriorityPlanIT`
+  pins the plans, under custom and generic plans and in three states of the statistics, and that
+  no statement of the relay without classes ever reads a class index.
+
+- **A receiver that hangs or fails slowly holds one CONCURRENT slot per pod - on by default.**
+  A send holds its slot until it ends, so a backlog for a receiver that never answers, or
+  answers its error after seconds, took every slot of every pod, and the rows of the receivers
+  that answer waited behind it (measured on 1.12.0: 2,000 rows for a receiver failing after
+  11 s, two pods of eight slots - the rows of a healthy receiver waited a median of 279 s). Now,
+  after `opentmf.outbox.concurrent.slow-receiver.after-failures` (3) sends to one receiver in a
+  row that failed only after holding their slot longer than `slow-receiver.slower-than` (1 s),
+  that receiver's rows hold ONE slot of the pod; its other rows are left by the claim - not
+  leased, not attempted, no attempt paid, due as before, their keys' order kept - and the other
+  receivers keep the slots. However large that backlog, with ordering keys or without, the claims
+  read past it, window by window, and the sweep of a quiet pod reads on, 500 rows at most. Every
+  send that succeeds, or that fails at once and so holds no slot, doubles the slots it may hold, and
+  with all of them the limit is gone; the rows left are due at once. A send that never returns stops
+  counting against its receiver at its send bound. A receiver is what the publisher names by the new
+  default method `OutboxPublisher.receiver` (null = never limited): the library's HTTP publisher
+  names the address's origin (the scheme's default port left out, so `https://h` and `https://h:443`
+  are one), its Kafka publisher none; a publisher of the service's own is covered once it names its
+  receivers. The new gauge `opentmf.outbox.receivers.limited` counts the receivers a pod limits (0
+  from the start), and a WARN line names each. `after-failures: 0` switches it off.
+  **Limits, all in README "A receiver that hangs or fails slowly":** the limited receiver's
+  rows go out one at a time per pod and park far later than before; a receiver that mostly
+  fails slowly is held too, also when it answers now and then; the first slow sends still take
+  the slots once, for one send's length; a send that does not hear its interrupt keeps its thread
+  and one slot until the pod restarts, so give the client a read timeout; per pod and in memory;
+  one origin is one receiver, so a hung backend behind a gateway that otherwise answers is not
+  limited, and an installation with all its receivers behind one gateway address has one limit for
+  all of them; the CONCURRENT lane only.
+  **Measured** (the invariants suite's F6, the two cases that were red and switched off since
+  they were written): 2,000 rows due for a receiver failing after 11 s - the rows of a healthy
+  receiver beside them waited 116 ms at the median and 5.3 s at most, none past the bound of
+  11 s, the slow receiver holding two of sixteen slots after the first 20 s; 178 ms and 1.3 s
+  with a receiver that never answered. A receiver failing one request in ten was not held.
+
+- **Six meters by priority class,** only with the classes on: `opentmf.outbox.priority.pending`,
+  `.parked`, `.in-flight`, `.relay-lag` (gauges), `.relayed` (counter) and `.wait` (timer), each
+  three series by `priority` = `high`, `normal`, `low`. They count the CONCURRENT lane's rows
+  only, each row in its own class; the meters by lane keep their names, tags and values.
+  `relay-lag` by class leaves parked rows out, so it grows only while a class is not served;
+  `wait` is the time from the instant a row became deliverable to the start of the send that
+  relayed it, for rows relayed at their first attempt.
+
+- **The ops row view carries the class:** `OutboxRowView.priority` and the fragment's
+  `OutboxRow.priority`, null for a row without a class - every row an earlier version wrote. The
+  record keeps its constructor of 1.12.0.
+
+### Changed
+
+- `OutboxAppend` has one more component, `priority`, and `OutboxRowView` has one more component,
+  `priority`. Both keep their constructors of 1.12.0, so code that builds them compiles and runs
+  unchanged; code that destructures either record in a pattern names one more component. A test
+  that compares a served row's JSON exactly sees `"priority":null` at its end.
+
+- **A record too large for Kafka is parked at its first attempt, with its size.** The library's
+  Kafka publisher now answers Kafka's `RecordTooLargeException` - the producer's, against its
+  `max.request.size`, or the broker's, against the topic's `max.message.bytes` - with a
+  `TerminalOutboxException`: the row reaches its exhaustion outcome at that attempt (parked, by
+  default), and its `last_error` names the record's size - key, value and headers in bytes,
+  computed from the record - the producer's `max.request.size`, and Kafka's own words. Sizes and
+  names only: never the payload, the key or a header's value. Up to 1.12.0 the row was retried
+  through its whole budget (ten attempts, about half an hour with the defaults) and parked with
+  `KafkaException: Send failed`; no retry could have made the record fit. Every other failure
+  keeps its retry path. A publisher of the service's own is not touched. README "A record too
+  large for Kafka".
+
+### Fixed
+
+- **CONCURRENT rows without an ordering key, over a paused transport, no longer hide the rows
+  behind them.** While a transport was paused (`claim-pause`, 1.11.0) its rows without a key were
+  read from the first one on every claim: a backlog of them larger than the skip window (ten
+  times the claim's room) hid every other CONCURRENT row of the pod until its rows had been due
+  for `claim-pause.max` (1 minute by default). The claims now read on from where the last one
+  got, as they always did for keys. **The order of a paused pod's claims changes with it:** rows
+  with a key are taken in key order from the cursor and take turns with the rows without one, where
+  both were taken in `id` order. A key's own rows keep their order. Such a claim reads up to ten
+  times its room of EACH kind, where it read that of both together, but 1,000 rows in all at most
+  (twice its room when that is more). The ORDERED lane is not touched.
+- **Changeset `010-outbox-aggregate-lookup` (1.12.0) no longer drops an index that is already
+  there.** For a large table README advised to build `ix_outbox_aggregate` out of band before the
+  upgrade, but the changeset dropped it and built it again at the start. Over a valid index of the
+  same three columns it is now marked ran. Its SQL and its checksum are unchanged, and a database
+  that recorded it is not touched. The advice in README "Upgrading to 1.12.0" is corrected.
+- A send failure whose chain of causes leads back into itself no longer holds the Kafka
+  publisher's thread for good.
+
+### Dependencies
+
+- spring-boot-starter-parent 4.2.0 → 4.2.1: the library is compiled and tested against Boot
+  4.2.1; a consumer's own parent wins at runtime. The requirement stays Spring Boot 4.1+.
+
+### Build (contributors)
+
+- pitest-maven 1.30.2 → 1.31.1 (the mutation profile only).
+- maven-enforcer-plugin 3.7.0 → 3.8.0 (build only).
+- The build requires Maven 3.10.2 or a later 3.10.x (3.9.x before); an older one stops at the
+  enforcer.
+- The invariants suite's two cases of a slow receiver's backlog beside a healthy receiver's
+  rows, switched off since they were written, run with every build, and a third holds a
+  receiver that mostly answers, then fails every request slowly, then answers again; ten
+  scenarios (thirteen cases) cover the priority classes and the roll-out over 1.12.0.
+  `-Dit.slow-receiver.after-failures=0` and `-Dit.priority.enabled=false` run them without the
+  limit and without the classes.
+- `OutboxSkippedRowsIT` counts, on PostgreSQL, the claims a row waits behind a backlog that is
+  left - a limited receiver's or a paused transport's, with keys and without, with the classes
+  off and on - and the claims a pass spends on classes with nothing to serve.
+- `OutboxOnboardingIT` has cells for a database the released 1.12.0 changelog migrated, for a
+  table locked while 011 waits, and for indexes built before the changeset that builds them.
+
 ## 1.12.0 - 2026-11-24
 
 ### Added

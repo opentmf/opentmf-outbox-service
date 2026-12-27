@@ -12,6 +12,9 @@ public final class Findings {
   final List<String> figures = new ArrayList<>();
   final List<String> notes = new ArrayList<>();
 
+  /** How many figures the scenario's report has printed; the rest are printed at the end. */
+  int reported;
+
   Findings(String scenario, long seed) {
     this.scenario = scenario;
     this.seed = seed;
@@ -39,6 +42,11 @@ public final class Findings {
     if (!items.isEmpty()) {
       throw new AssertionError(this.toString());
     }
+    // what the scenario measured after its invariants were checked and reported
+    figures
+        .subList(reported, figures.size())
+        .forEach(f -> System.out.printf("INVARIANTS: scenario %s figure  %s%n", scenario, f));
+    reported = figures.size();
   }
 
   @Override

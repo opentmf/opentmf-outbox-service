@@ -8,11 +8,16 @@ import static org.mockito.Mockito.when;
 
 import java.util.List;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.opentmf.outbox.OutboxEvent;
+import org.opentmf.outbox.OutboxPriority;
 import org.opentmf.outbox.OutboxPublisher;
 import org.opentmf.outbox.OutboxPublisher.Lane;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
 
 /** Lane and key frozen at append; nothing a publisher does here can fail the append. */
+@ExtendWith(OutputCaptureExtension.class)
 class OutboxLaneStamperTests {
 
   private final OutboxPublisher publisher = mock(OutboxPublisher.class, CALLS_REAL_METHODS);
@@ -108,5 +113,62 @@ class OutboxLaneStamperTests {
   void aBlankKey_isNoKey() {
     assertThat(OutboxLaneStamper.fit(" ")).isNull();
     assertThat(OutboxLaneStamper.fit("")).isNull();
+  }
+
+  // ------------------------------------------------ a priority class on the ORDERED lane (1.13.0)
+
+  private OutboxEvent stampedWithAClass(Lane lane, String destination) {
+    when(publisher.supports(any())).thenReturn(true);
+    when(publisher.lane(any())).thenReturn(lane);
+    OutboxEvent event = row(destination);
+    event.setPriority(OutboxPriority.HIGH);
+    stamper.stamp(event);
+    return event;
+  }
+
+  /** The classes on: a class on an ORDERED row is stored, ignored and said - once per pod. */
+  @Test
+  void withTheClassesOn_aClassOnAnOrderedRow_isKept_andSaidOnce(CapturedOutput output) {
+    stamper.priorityClassesRead();
+
+    OutboxEvent first = stampedWithAClass(Lane.ORDERED, "topic-of-the-first");
+    stampedWithAClass(Lane.ORDERED, "topic-of-the-second");
+
+    assertThat(first.getPriority()).isEqualTo(OutboxPriority.HIGH);
+    assertThat(first.getLane()).isEqualTo(Lane.ORDERED);
+    assertThat(output.getOut())
+        .containsOnlyOnce("carries the priority class HIGH and rides the ORDERED lane")
+        .contains("topic-of-the-first")
+        .doesNotContain("topic-of-the-second");
+  }
+
+  /** A class on a CONCURRENT row is what the classes are for: nothing to say. */
+  @Test
+  void withTheClassesOn_aClassOnAConcurrentRow_saysNothing(CapturedOutput output) {
+    stamper.priorityClassesRead();
+
+    stampedWithAClass(Lane.CONCURRENT, "https://hub/quiet-concurrent");
+
+    assertThat(output.getOut()).doesNotContain("rides the ORDERED lane");
+  }
+
+  /** The classes off: a class is stored for the day they are switched on, and nothing is said. */
+  @Test
+  void withTheClassesOff_aClassOnAnOrderedRow_saysNothing(CapturedOutput output) {
+    OutboxEvent event = stampedWithAClass(Lane.ORDERED, "topic-while-off");
+
+    assertThat(event.getPriority()).isEqualTo(OutboxPriority.HIGH);
+    assertThat(output.getOut()).doesNotContain("rides the ORDERED lane");
+  }
+
+  /** A row without a class never raises the word, whatever its lane. */
+  @Test
+  void withTheClassesOn_anOrderedRowWithoutAClass_saysNothing(CapturedOutput output) {
+    stamper.priorityClassesRead();
+    when(publisher.supports(any())).thenReturn(true);
+
+    stamper.stamp(row("topic-without-a-class"));
+
+    assertThat(output.getOut()).doesNotContain("rides the ORDERED lane");
   }
 }

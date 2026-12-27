@@ -107,6 +107,45 @@ class OutboxWriterTests {
   }
 
   @Test
+  void append_storesThePriorityClassAsGiven_andNoneWhenNoneIsGiven() {
+    stubSave();
+    OutboxAppend plain = OutboxAppend.of("agg", "a-1", "e.v1", "topic", Map.of("k", "v"));
+
+    assertThat(writer.append(plain).getPriority()).as("no class given").isNull();
+    assertThat(writer.append(plain.withPriority(OutboxPriority.HIGH)).getPriority())
+        .isEqualTo(OutboxPriority.HIGH);
+    assertThat(writer.append(plain.withPriority(OutboxPriority.NORMAL)).getPriority())
+        .as("NORMAL given is stored as NORMAL, not as none")
+        .isEqualTo(OutboxPriority.NORMAL);
+    assertThat(writer.append("agg", "a-1", "e.v1", "topic", Map.of()).getPriority())
+        .as("the overloads without a request name no class")
+        .isNull();
+  }
+
+  /** The request shape of 1.12.0 still builds, and every wither carries the class along. */
+  @Test
+  void theRequest_keepsItsNineArgumentShape_andItsWithersCarryTheClass() {
+    OffsetDateTime hold = OffsetDateTime.now().plusHours(1);
+    OutboxAppend upTo1120 =
+        new OutboxAppend("agg", "a-1", "e.v1", "topic", "profile", "p", Map.of(), hold, "ref");
+
+    assertThat(upTo1120.priority()).isNull();
+    OutboxAppend low =
+        upTo1120
+            .withPriority(OutboxPriority.LOW)
+            .withClientProfile("other")
+            .withHeaders(Map.of("h", "1"))
+            .withReleaseAt(null)
+            .withReference("ref-2");
+    assertThat(low.priority()).isEqualTo(OutboxPriority.LOW);
+    assertThat(low.clientProfile()).isEqualTo("other");
+    assertThat(low.headers()).containsEntry("h", "1");
+    assertThat(low.releaseAt()).isNull();
+    assertThat(low.reference()).isEqualTo("ref-2");
+    assertThat(low.withPriority(null).priority()).as("a class can be taken off again").isNull();
+  }
+
+  @Test
   void append_stampsTheLaneThroughTheLazilyResolvedStamper() {
     stubSave();
     OutboxLaneStamper stamper = mock(OutboxLaneStamper.class);

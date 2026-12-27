@@ -59,7 +59,11 @@ class OutboxRowViewTests {
     return event;
   }
 
-  /** The default views as up to 1.11.0, byte for byte. */
+  /**
+   * The default views as up to 1.11.0, byte for byte - and since 1.13.0 one more property after
+   * them: {@code priority}, PRESENT AND NULL for a row without a class, which is every row an
+   * earlier version wrote (the OpenAPI fragment declares it nullable, not required).
+   */
   @Test
   void byDefault_theViewIsTodays_byteForByte() {
     String json =
@@ -77,7 +81,38 @@ class OutboxRowViewTests {
                 + "\"lastError\":\"HttpServerErrorException.InternalServerError:"
                 + " 500 Internal Server Error on POST request for \\\"https://hub/cb\\\":"
                 + " {\\\"echo\\\":{\\\"msisdn\\\":\\\"905551112233\\\"}}\","
-                + "\"payload\":\"{\\\"msisdn\\\":\\\"905551112233\\\"}\"}");
+                + "\"payload\":\"{\\\"msisdn\\\":\\\"905551112233\\\"}\","
+                + "\"priority\":null}");
+  }
+
+  /** A row appended with a class serves it by name, as the last property of the view. */
+  @Test
+  void aRowWithAClass_servesItByName() {
+    OutboxEvent row = failedRow();
+    row.setPriority(OutboxPriority.HIGH);
+
+    OutboxRowView view = OutboxRowView.of(row, true, AT);
+
+    assertThat(view.priority()).isEqualTo(OutboxPriority.HIGH);
+    assertThat(JsonMapper.builder().build().writeValueAsString(view))
+        .endsWith(",\"priority\":\"HIGH\"}");
+  }
+
+  /** The record's constructor as it was up to 1.12.0 still makes a view: one without a class. */
+  @Test
+  void theConstructorOf1120_stillMakesAView_withoutAClass() {
+    OutboxRowView view =
+        new OutboxRowView(
+            7L, "t", "a", "e", "d", null, null, 0, false, false, AT, AT, null, null, null, null,
+            null, null, null);
+
+    assertThat(view.id()).isEqualTo(7L);
+    assertThat(view.priority()).isNull();
+    assertThat(view)
+        .isEqualTo(
+            new OutboxRowView(
+                7L, "t", "a", "e", "d", null, null, 0, false, false, AT, AT, null, null, null,
+                null, null, null, null, null));
   }
 
   /**
