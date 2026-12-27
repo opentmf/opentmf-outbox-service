@@ -302,7 +302,7 @@ public interface OutboxEventRepository
 
   /** The table's indexes - read only while a feature with indexes of its own is switched on. */
   @QueryHints(@QueryHint(name = GAUGE_TIMEOUT_HINT, value = GAUGE_TIMEOUT_MILLIS))
-  @Query(value = OutboxGaugeSql.INDEXES, nativeQuery = true)
+  @Query(value = OutboxIndexSql.INDEXES, nativeQuery = true)
   List<TableIndex> findIndexes();
 
   /** The open rows of one listed kind, or of all others together ({@code kind} null). */
