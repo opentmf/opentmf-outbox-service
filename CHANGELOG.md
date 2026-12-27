@@ -139,6 +139,7 @@ next one tries again.
 ### Build (contributors)
 
 - pitest-maven 1.30.2 → 1.31.1 (the mutation profile only).
+- maven-enforcer-plugin 3.7.0 → 3.8.0 (build only).
 - The build accepts Maven 3.9.x or 3.10.x (3.9.x only before).
 - The invariants suite's two cases of a slow receiver's backlog beside a healthy receiver's
   rows, switched off since they were written, run with every build, and a third holds a
