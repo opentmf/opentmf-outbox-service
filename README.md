@@ -1159,8 +1159,10 @@ Since 1.13.0 a pod limits such a receiver:
   ORIGIN - scheme, host and port, the scheme's default port left out - so one host is one
   receiver whatever the paths; its Kafka
   publisher names none (a broker out of reach is the claim pause's). A service's own
-  CONCURRENT publisher is limited only once it names its receivers - name what answers, or
-  hangs, together:
+  CONCURRENT publisher is limited only once it names its receivers. Its names are compared as
+  they are given, whatever its scheme: the lower case and the default port (80 for http, 443
+  for https) are the HTTP publisher's own, so `sftp://h` and `sftp://h:22` would be two
+  receivers. Name what answers, or hangs, together:
 
   ```java
   public String receiver(OutboxEvent e) { return clientNameOf(e); }  // null = never limited
@@ -1197,7 +1199,10 @@ What the limit costs, and where it ends:
   attempt. A blocking call that does not hear the interrupt still keeps its thread, and with it
   one slot of the lane, until the pod restarts: a limited receiver that keeps hanging that way
   costs a pod about one more slot per send bound, where it could take all of them within one
-  bound up to 1.12.0. The remedy is a read timeout on the client.
+  bound up to 1.12.0. When such a call does return after all, its thread goes on with the rest
+  of its key's run, which no longer counts against the receiver either: for that moment a
+  limited receiver can hold one run more than its slots. The remedy is a read timeout on the
+  client.
 - **Per pod, in memory.** Every pod learns by its own sends, and a restarted pod learns
   again. A limited receiver holds one slot on each pod.
 - **One origin is one receiver.** Several backends behind one gateway address are one
