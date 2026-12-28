@@ -6,7 +6,7 @@ import org.opentmf.outbox.OutboxEvent;
 import org.opentmf.outbox.OutboxPriority;
 
 /**
- * Maps {@link OutboxEvent#getPriority()} to its column (1.13.0): the class by name, {@code null}
+ * Maps {@code OutboxEvent.priority} to its column (1.13.0): the class by name, {@code null}
  * for a row that names none. A value the column holds that this version does not know - written
  * by hand, or by a later version during a rolling start - is read as {@link
  * OutboxPriority#NORMAL}, exactly as the claim's statements rank it: no stored value can make a
