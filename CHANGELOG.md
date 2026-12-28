@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.13.0 - 2026-12-25
+## 1.13.0 - 2026-12-28
 
 **For a service that adopts this version: paste the ops OAS fragment again.** It has one new
 property, `priority`, on `OutboxRow` - a string (`HIGH`, `NORMAL`, `LOW`) or null, not required.
