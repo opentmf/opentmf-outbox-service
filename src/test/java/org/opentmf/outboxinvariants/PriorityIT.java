@@ -564,6 +564,8 @@ class PriorityIT {
    * plan must not change result type"): a claim that fails runs again, a booking that fails behind
    * a send that succeeded leaves the row to its lease, and it is sent once more. No row is lost,
    * none parks. The column is one no release knows, so the cell holds for every previous release.
+   * What it proves: a pod of the previous release, at work when the schema gains a column it does
+   * not know, keeps working beside that schema, which is what every rolling upgrade asks of it.
    * Runs last, for it changes the table.
    */
   @Test
