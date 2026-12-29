@@ -27,6 +27,7 @@ import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
 import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.Timer;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import io.micrometer.observation.Observation;
 import io.opentelemetry.api.trace.StatusCode;
@@ -141,6 +142,8 @@ class OutboxRelayWorkerTests {
         }
       };
 
+  private final OutboxMetrics metrics =
+      new OutboxMetrics(registry, repository, Duration.ofSeconds(15));
   private final OutboxRelayWorker worker = workerOn(lane);
 
   /**
@@ -161,7 +164,7 @@ class OutboxRelayWorkerTests {
     return new OutboxRelayWorker(repository,
         new OutboxPublisherRouter(List.of(publisher)),
         new OutboxBackoff(properties),
-        new OutboxMetrics(registry, repository, Duration.ofSeconds(15)),
+        metrics,
         properties,
         listeners,
         tx,
@@ -1032,6 +1035,201 @@ class OutboxRelayWorkerTests {
     concurrent(3L, null);
     relay();
     assertThat(stamps.get(2)).isBefore(OffsetDateTime.now().plusSeconds(4));
+  }
+
+  // ------------------------------------------- the failed attempts and the wait (1.14.0)
+
+  private double failed(Lane rowLane, String outcome) {
+    return registry
+        .get("opentmf.outbox.failed")
+        .tag("lane", OutboxMetrics.laneTag(rowLane))
+        .tag("outcome", outcome)
+        .counter()
+        .count();
+  }
+
+  /** Every failed attempt counted, over both lanes and all outcomes. */
+  private double failed() {
+    return counter("opentmf.outbox.failed");
+  }
+
+  private OutboxEvent of(Lane rowLane, long id, int attempts) {
+    OutboxEvent event = pending(id, attempts);
+    event.setLane(rowLane);
+    return event;
+  }
+
+  @ParameterizedTest
+  @EnumSource(Lane.class)
+  void aFailedAttempt_countsInItsLane_byWhatBecameOfTheRow(Lane rowLane) {
+    of(rowLane, 1L, 0);
+    of(rowLane, 2L, properties.getMaxAttempts() - 1);
+    doThrow(new RuntimeException("receiver 503")).when(publisher).deliver(any());
+
+    relay();
+
+    assertThat(failed(rowLane, "retry")).isEqualTo(1d);
+    assertThat(failed(rowLane, "parked")).isEqualTo(1d);
+    assertThat(failed()).as("nothing in the other lane, nothing dropped").isEqualTo(2d);
+  }
+
+  @ParameterizedTest
+  @EnumSource(Lane.class)
+  void aRowItsPublisherDrops_countsAsDropped(Lane rowLane) {
+    when(publisher.onExhausted(any())).thenReturn(ExhaustionOutcome.DROP);
+    of(rowLane, 1L, properties.getMaxAttempts() - 1);
+    doThrow(new RuntimeException("hub 410 gone")).when(publisher).deliver(any());
+
+    relay();
+
+    assertThat(failed(rowLane, "dropped")).isEqualTo(1d);
+    assertThat(failed()).isEqualTo(1d);
+    assertThat(counter(OutboxMetrics.DROPPED)).as("by destination, as before").isEqualTo(1d);
+  }
+
+  /** A row stamped with no lane is the ORDERED lane's, here as in the gauges. */
+  @Test
+  void aRowWithoutALane_countsAsOrdered() {
+    pending(1L, 0);
+    doThrow(new RuntimeException("receiver 503")).when(publisher).deliver(any());
+
+    relay();
+
+    assertThat(failed(Lane.ORDERED, "retry")).isEqualTo(1d);
+  }
+
+  /** A row no publisher takes fails in the claim itself: counted once that has committed. */
+  @Test
+  void anUnroutableRow_countsWithItsClaim_andNotWhenTheClaimRollsBack() {
+    when(publisher.supports(any())).thenReturn(false);
+    of(Lane.CONCURRENT, 1L, properties.getMaxAttempts() - 2);
+
+    failCommits = true;
+    worker.relayBatch(false); // the CONCURRENT claim alone; it logs its failure
+    assertThat(rolledBack).isEqualTo(1);
+    assertThat(failed()).as("the claim rolled back, the attempt with it").isZero();
+
+    failCommits = false;
+    relay();
+    assertThat(failed(Lane.CONCURRENT, "retry")).isEqualTo(1d);
+    assertThat(failed()).isEqualTo(1d);
+
+    of(Lane.ORDERED, 2L, properties.getMaxAttempts() - 1);
+    relay();
+    assertThat(failed(Lane.ORDERED, "parked")).isEqualTo(1d);
+    assertThat(failed()).as("the first one is in its backoff").isEqualTo(2d);
+  }
+
+  /** The send succeeded and its booking was refused: booked as a failure, once. */
+  @Test
+  void aRefusedBooking_isOneFailedAttempt_howeverOftenItIsBooked() {
+    of(Lane.CONCURRENT, 1L, 0);
+    doAnswer(
+            inv -> {
+              throw new IllegalStateException("hook refused");
+            })
+        .when(publisher)
+        .onBooked(any(), any());
+
+    relay();
+
+    assertThat(rolledBack).as("as relayed, then as failed with the hook").isEqualTo(2);
+    assertThat(failed(Lane.CONCURRENT, "retry")).isEqualTo(1d);
+    assertThat(failed()).isEqualTo(1d);
+    assertThat(counter(OutboxMetrics.RELAYED)).isZero();
+  }
+
+  /** The pod before died mid-send: what this claim books for it is a failed attempt as well. */
+  @ParameterizedTest
+  @EnumSource(Lane.class)
+  void aLeaseThatLapsedMidSend_isAFailedAttempt(Lane rowLane) {
+    lapsedWhileSending(1L, 0, rowLane);
+
+    relay();
+
+    assertThat(failed(rowLane, "retry")).isEqualTo(1d);
+  }
+
+  /** Neither a row withdrawn while it was sent nor one another holder owns now is counted here. */
+  @Test
+  void aCancelledRowsFailure_andOneThatIsNotBookedHere_areNotCounted() {
+    OutboxEvent cancelled = of(Lane.CONCURRENT, 1L, 0);
+    OutboxEvent taken = of(Lane.CONCURRENT, 2L, 0);
+    doAnswer(
+            inv -> {
+              cancelled.setCancelledOn(OffsetDateTime.now());
+              throw new RuntimeException("receiver 503");
+            })
+        .when(publisher)
+        .deliver(cancelled);
+    doAnswer(
+            inv -> {
+              taken.setClaimedUntil(OffsetDateTime.now().plusHours(1));
+              throw new RuntimeException("receiver 503");
+            })
+        .when(publisher)
+        .deliver(taken);
+
+    relay();
+
+    assertThat(cancelled.getLastError()).contains("receiver 503");
+    assertThat(failed()).isZero();
+  }
+
+  private Timer waitOf(Lane rowLane) {
+    return registry.get("opentmf.outbox.wait").tag("lane", OutboxMetrics.laneTag(rowLane)).timer();
+  }
+
+  @ParameterizedTest
+  @EnumSource(Lane.class)
+  void aRowRelayedAtItsFirstAttempt_waitedFromTheMomentItWasDeliverable(Lane rowLane) {
+    of(rowLane, 1L, 0).setCreatedOn(OffsetDateTime.now().minusSeconds(40));
+    OutboxEvent held = of(rowLane, 2L, 0);
+    held.setCreatedOn(OffsetDateTime.now().minusHours(5));
+    held.setReleaseAt(OffsetDateTime.now().minusSeconds(20)); // its hold's end, not its append
+
+    relay();
+
+    assertThat(waitOf(rowLane).count()).isEqualTo(2);
+    assertThat(waitOf(rowLane).totalTime(TimeUnit.SECONDS)).isBetween(59d, 90d);
+    for (Lane each : Lane.values()) {
+      assertThat(waitOf(each).count()).isEqualTo(each == rowLane ? 2 : 0);
+    }
+  }
+
+  /**
+   * Its wait is its backoff's, or somebody's who gave it back - an unparked row starts at attempt
+   * zero again, hours after its append.
+   */
+  @ParameterizedTest
+  @EnumSource(Lane.class)
+  void aRowThatWasSentBefore_isLeftOutOfTheWait_anUnparkedOneToo(Lane rowLane) {
+    of(rowLane, 1L, 1).setCreatedOn(OffsetDateTime.now().minusHours(5));
+    OutboxEvent unparked = of(rowLane, 2L, 0);
+    unparked.setCreatedOn(OffsetDateTime.now().minusHours(5));
+    unparked.setLastError("ServiceUnavailable: 503"); // the unpark keeps it
+
+    relay();
+
+    assertThat(counter(OutboxMetrics.RELAYED)).isEqualTo(2d);
+    assertThat(waitOf(rowLane).count()).isZero();
+  }
+
+  /** The same of the wait by priority class, whose rows are left out for the same reason. */
+  @Test
+  void anUnparkedRow_isLeftOutOfItsClasssWait() {
+    metrics.byPriorityClass();
+    OutboxEvent unparked = of(Lane.CONCURRENT, 1L, 0);
+    unparked.setCreatedOn(OffsetDateTime.now().minusHours(5));
+    unparked.setLastError("ServiceUnavailable: 503");
+    of(Lane.CONCURRENT, 2L, 0).setCreatedOn(OffsetDateTime.now().minusSeconds(1));
+
+    relay();
+
+    Timer wait =
+        registry.get(OutboxMetrics.PRIORITY_WAIT).tag(OutboxMetrics.TAG_PRIORITY, "normal").timer();
+    assertThat(wait.count()).as("the row sent for the first time alone").isEqualTo(1);
+    assertThat(wait.max(TimeUnit.MINUTES)).isLessThan(1d);
   }
 
   // ------------------------------------------------------------ cancel against a live lease

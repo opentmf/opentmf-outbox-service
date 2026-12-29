@@ -36,6 +36,7 @@ import org.opentmf.outbox.OutboxPublisher.Lane;
 import org.opentmf.outbox.OutboxRelayedListener;
 import org.opentmf.outbox.OutboxSendError;
 import org.opentmf.outbox.TerminalOutboxException;
+import org.opentmf.outbox.internal.OutboxMetrics.FailedOutcome;
 import org.opentmf.outbox.internal.OutboxPriorityTurns.Pick;
 import org.springframework.transaction.support.TransactionOperations;
 
@@ -194,6 +195,12 @@ class OutboxRelayWorker {
    */
   private final Set<Leased> heldHere = ConcurrentHashMap.newKeySet();
 
+  /**
+   * The failed attempts the running claim has booked itself, for rows no publisher takes (1.14.0):
+   * counted when it commits, dropped with a claim that rolls back. The claiming thread's alone.
+   */
+  private final List<Runnable> failedInClaim = new ArrayList<>();
+
   /** The publisher classes whose {@code receiver} threw: each is told once. */
   private final Set<String> receiverThrew = ConcurrentHashMap.newKeySet();
 
@@ -315,9 +322,13 @@ class OutboxRelayWorker {
     failureText = text;
   }
 
-  /** The claim's rows, their stamps mirrored and the claim's time noted on each. */
-  private static Claimed committed(Claimed claimed, long startedAt) {
+  /**
+   * The claim's rows, their stamps mirrored and the claim's time noted on each; the attempts it
+   * booked for rows no publisher takes are counted now that it has committed.
+   */
+  private Claimed committed(Claimed claimed, long startedAt) {
     long committedAt = System.nanoTime();
+    failedInClaim.forEach(Runnable::run);
     for (Leased row : claimed.rows()) {
       row.mirrorStamp();
       row.claimed(committedAt - startedAt, committedAt);
@@ -414,6 +425,7 @@ class OutboxRelayWorker {
 
   /** The ORDERED claim, its own short transaction on the relay thread; its failure fails it. */
   private Claimed claimOrdered() {
+    failedInClaim.clear();
     long startedAt = System.nanoTime();
     Claimed claimed = tx.execute(status -> claimOrdered(clock.now(), properties.getBatchSize()));
     return committed(claimed, startedAt);
@@ -429,6 +441,7 @@ class OutboxRelayWorker {
     if (room == 0) {
       return Claimed.NONE;
     }
+    failedInClaim.clear();
     try {
       long startedAt = System.nanoTime();
       Claimed claimed =
@@ -1086,7 +1099,7 @@ class OutboxRelayWorker {
     try {
       return router.resolve(row);
     } catch (Throwable ex) { // a router or a publisher's supports() may throw anything
-      registerFailure(row, null, asFailure(ex));
+      failedInClaim.add(counting(row, registerFailure(row, null, asFailure(ex))));
       return null;
     }
   }
@@ -1628,15 +1641,19 @@ class OutboxRelayWorker {
     }
     String destination = row.getDestination();
     int tries = row.getAttempts() + 1;
-    if (row.getLane() != Lane.CONCURRENT) {
-      return () -> metrics.recordRelayed(destination, tries);
-    }
-    // by priority class (1.13.0; nothing while the classes are off): the CONCURRENT lane's rows
+    // an unpark sets the attempts back to zero and keeps the failure's text: that row was sent
+    // before too, and what it waited is no measure of the relay
+    boolean firstAttempt = tries == 1 && row.getLastError() == null;
+    Duration waited = firstAttempt ? waited(row, leased.sendStartedAt) : null;
+    Lane rowLane = row.getLane();
     OutboxPriority priority = row.getPriority();
-    Duration waited = tries == 1 ? waited(row, leased.sendStartedAt) : null;
     return () -> {
       metrics.recordRelayed(destination, tries);
-      metrics.recordRelayedOfClass(priority, waited);
+      metrics.recordWait(rowLane, waited);
+      if (rowLane == Lane.CONCURRENT) {
+        // by priority class (1.13.0; nothing while the classes are off): this lane's rows only
+        metrics.recordRelayedOfClass(priority, waited);
+      }
     };
   }
 
@@ -1675,10 +1692,30 @@ class OutboxRelayWorker {
     if (withHook) {
       leased.publisher.onBooked(row, booking);
     }
+    return counting(row, booking);
+  }
+
+  /**
+   * What the meters count of a booked failure, once its transaction has committed: the attempt, by
+   * what became of the row (1.14.0), and a dropped row by its destination. An attempt that failed
+   * after its row was cancelled counts nowhere: the row retires.
+   */
+  private Runnable counting(OutboxEvent row, OutboxBooking booking) {
+    if (booking.outcome() == Outcome.CANCELLED) {
+      return NOTHING;
+    }
+    Lane rowLane = row.getLane();
+    if (booking.outcome() == Outcome.RETRY) {
+      return () -> metrics.recordFailed(rowLane, FailedOutcome.RETRY);
+    }
+    if (booking.exhaustion() != ExhaustionOutcome.DROP) {
+      return () -> metrics.recordFailed(rowLane, FailedOutcome.PARKED);
+    }
     String destination = row.getDestination();
-    return booking.exhaustion() == ExhaustionOutcome.DROP
-        ? () -> metrics.recordDropped(destination)
-        : NOTHING;
+    return () -> {
+      metrics.recordFailed(rowLane, FailedOutcome.DROPPED);
+      metrics.recordDropped(destination);
+    };
   }
 
   private static void logLapsed(Leased leased) {

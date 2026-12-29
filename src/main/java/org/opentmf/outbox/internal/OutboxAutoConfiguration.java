@@ -329,6 +329,7 @@ public class OutboxAutoConfiguration {
       OutboxMetrics metrics) {
     OutboxRelay relay = new OutboxRelay(worker, properties, lane, orderedLane, heartbeat, clock);
     metrics.watchRelay(relay); // opentmf.outbox.relay.running
+    metrics.watchSendSlots(lane); // opentmf.outbox.send-slots.busy and .max
     return relay;
   }
 

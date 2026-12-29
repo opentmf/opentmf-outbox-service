@@ -41,7 +41,30 @@ class OutboxMetersStayIT {
 
   /** The meters added since the pictures were taken. */
   private static final List<String> SINCE_1_14 =
-      List.of("opentmf.outbox.name.lane.", "opentmf.outbox.receiver.parked");
+      List.of(
+          "opentmf.outbox.failed",
+          "opentmf.outbox.wait",
+          "opentmf.outbox.send-slots.",
+          "opentmf.outbox.name.lane.",
+          "opentmf.outbox.receiver.parked");
+
+  /**
+   * What a service that switches nothing on sees more than with 1.13.0: read in the pod. Fourteen
+   * series where they are exported - a timer is three, its count, its sum and its maximum.
+   */
+  private static final String JOINED =
+      """
+      COUNTER opentmf.outbox.failed{lane=concurrent,outcome=dropped} 0
+      COUNTER opentmf.outbox.failed{lane=concurrent,outcome=parked} 0
+      COUNTER opentmf.outbox.failed{lane=concurrent,outcome=retry} 0
+      COUNTER opentmf.outbox.failed{lane=ordered,outcome=dropped} 0
+      COUNTER opentmf.outbox.failed{lane=ordered,outcome=parked} 0
+      COUNTER opentmf.outbox.failed{lane=ordered,outcome=retry} 0
+      GAUGE opentmf.outbox.send-slots.busy{} 0
+      GAUGE opentmf.outbox.send-slots.max{} 8
+      TIMER opentmf.outbox.wait{lane=concurrent} 0
+      TIMER opentmf.outbox.wait{lane=ordered} 0
+      """;
 
   /** Every statement Hibernate sends, while a test listens. */
   public static class Statements implements StatementInspector {
@@ -191,6 +214,9 @@ class OutboxMetersStayIT {
   /** The names of all meters behind the last picture, those that joined since included. */
   private List<String> lastMeters = List.of();
 
+  /** The meters that joined since 1.13.0, as the last picture's application showed them. */
+  private String lastJoined = "";
+
   /** The picture after one refresh over the fixed rows, and the statements that refresh sent. */
   private String picture(List<String> statements, String... properties) throws Exception {
     try (ConfigurableApplicationContext context = started(properties)) {
@@ -203,16 +229,24 @@ class OutboxMetersStayIT {
         statements.addAll(Statements.SENT);
         List<Meter> meters = context.getBean(MeterRegistry.class).getMeters();
         lastMeters = meters.stream().map(meter -> meter.getId().getName()).toList();
-        return meters.stream()
-            .filter(meter -> meter.getId().getName().startsWith("opentmf.outbox."))
-            .filter(meter -> SINCE_1_14.stream().noneMatch(meter.getId().getName()::startsWith))
-            .map(OutboxMetersStayIT::line)
-            .sorted()
-            .collect(Collectors.joining("\n", "", "\n"));
+        lastJoined = lines(meters, true);
+        return lines(meters, false);
       } finally {
         swap("outbox_filled", "outbox_empty");
       }
     }
+  }
+
+  /** The library's meters, a line each: those that joined since 1.13.0, or those before. */
+  private static String lines(List<Meter> meters, boolean joined) {
+    return meters.stream()
+        .filter(meter -> meter.getId().getName().startsWith("opentmf.outbox."))
+        .filter(
+            meter ->
+                SINCE_1_14.stream().anyMatch(meter.getId().getName()::startsWith) == joined)
+        .map(OutboxMetersStayIT::line)
+        .sorted()
+        .collect(Collectors.joining("\n", "", "\n"));
   }
 
   private static String line(Meter meter) {
@@ -246,6 +280,7 @@ class OutboxMetersStayIT {
     List<String> statements = new ArrayList<>();
 
     assertThat(picture(statements)).isEqualTo(sorted(BY_LANE));
+    assertThat(lastJoined).as("read in the pod, no statement more").isEqualTo(sorted(JOINED));
 
     assertThat(statements)
         .as("one refresh's statements, none of them a reading by receiver")

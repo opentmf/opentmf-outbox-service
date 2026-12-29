@@ -815,6 +815,18 @@ each gauge by class, each over a class index.
 - **By name (1.13.0), only with `opentmf.outbox.names` set:** the waiting rows under names
   the service gives to groups of `aggregateType`s - "Waiting rows by name". They are read
   after the gauges above, in the same schedule, and fail alone.
+- **Failed attempts, the wait and the send slots (1.14.0):** `failed`, `wait` and
+  `send-slots.*` are counted in the pod as it works, with no database read, so each pod shows its
+  own and they never read NaN. They are there from the start: fourteen series a pod. No label
+  carries a destination - for an HTTP receiver that is a whole address.
+  - *A receiver refuses everything:* `rate(opentmf_outbox_failed_total[5m])` rises at the first
+    refusals. `parked` rises only once a row's attempts are used up, and `attempts` counts a row
+    only once it is relayed.
+  - *Rows leave late:* `wait` has every row that was relayed at its first attempt; `relay-lag`
+    shows the oldest open row at a refresh and misses a backlog that comes and goes between two.
+  - *Why they leave late:* with `send-slots.busy` at `send-slots.max` the receivers are slow or
+    `concurrent.max-in-flight` is too low; with slots free and a growing `relay-lag` the claim or
+    the database is slow, or the rows wait behind earlier ones of their key.
 - **By receiver (1.14.0), only with `opentmf.outbox.receivers` set:** the parked rows by
   the receiver they wait for and why they were given up - "Parked rows by receiver". Read
   last, in the same schedule; it fails alone too.
@@ -841,7 +853,7 @@ each gauge by class, each over a class index.
 | `opentmf.outbox.priority.in-flight` | gauge by `priority` | CONCURRENT rows of the class under a live lease, send not booked yet (1.13.0, classes on) |
 | `opentmf.outbox.priority.relay-lag` | gauge by `priority` | Seconds the class's oldest pending CONCURRENT row that is NOT parked has been deliverable (1.13.0, classes on) - **the starvation signal**: it grows while a class is not served. Unlike `relay-lag` by lane it leaves parked rows out, so a parked row never reads as a class that waits |
 | `opentmf.outbox.priority.relayed` | counter by `priority` | CONCURRENT rows of the class relayed (1.13.0, classes on) - the shares as they were served: `rate()` of one class over the sum |
-| `opentmf.outbox.priority.wait` | timer by `priority` | From the instant a CONCURRENT row became deliverable (its hold's end, if later) to the start of the send that relayed it, for rows relayed at their FIRST attempt (1.13.0, classes on) - what the class bought; a row that was sent before is left out, its wait is its backoff's |
+| `opentmf.outbox.priority.wait` | timer by `priority` | From the instant a CONCURRENT row became deliverable (its hold's end, if later) to the start of the send that relayed it, for rows relayed at their FIRST attempt (1.13.0, classes on) - what the class bought; a row that was sent before is left out, its wait is its backoff's - since 1.14.0 also one that was parked and unparked |
 | `opentmf.outbox.indexes.missing` | gauge by `feature` | Indexes a feature that is switched on, `priority` or `names`, waits for - missing or invalid; for `names` also of another shape (1.13.0): 0 when the feature runs, above 0 while it waits - worth an alert; NaN before the first look has succeeded. Absent for a feature that is off |
 | `opentmf.outbox.name.due` | gauge by `name` | Rows of the name's kinds, both lanes, that are deliverable now and not parked - a row being sent included until it is booked (1.13.0, names given) |
 | `opentmf.outbox.name.held` | gauge by `name` | Rows not deliverable yet and not parked: their hold (`releaseAt`) or their backoff has not passed (1.13.0, names given) |
@@ -853,6 +865,9 @@ each gauge by class, each over a class index.
 | `opentmf.outbox.relayed`   | counter | Successful relays, tagged by `destination`         |
 | `opentmf.outbox.dropped`   | counter | Rows given up by a publisher's DROP policy, tagged by `destination` (never counted as relayed) |
 | `opentmf.outbox.attempts`  | summary | Delivery attempts a relayed row took               |
+| `opentmf.outbox.failed`    | counter by `lane` and `outcome` | Failed attempts THIS pod booked (1.14.0), by what became of the row: `retry` (its backoff, then again), `parked` or `dropped`. Counted once the booking has committed; a send that outran its lease and a row no publisher takes count too. Not counted: a row cancelled while it was sent, which retires, and a booking another pod's lease has overtaken |
+| `opentmf.outbox.wait`      | timer by `lane` | From the instant a row became deliverable (its hold's end, if later than its append) to the start of the send that relayed it (1.14.0), for rows relayed at their FIRST attempt: a row that was sent before, an unparked one included, is left out |
+| `opentmf.outbox.send-slots.busy`, `.max` | gauges | The CONCURRENT lane's send slots of THIS pod that are taken, and how many it has, `concurrent.max-in-flight` (1.14.0) - read in the pod, no database |
 | `opentmf.outbox.pruned`    | counter by `state` | Rows the retention prune deleted (1.12.0), every committed batch's rows as it commits - so a call that ends in an error still has its earlier batches counted. `state` is the kind of ROW deleted, `relayed` or `cancelled` (a row withdrawn by `cancel`), not an outcome of the prune: `state="cancelled"` does not count cancelled prunes |
 | `opentmf.outbox.relay`     | timer   | The `outbox relay` span's observation (1.12.0) - a row's round: renewal, send, booking - tagged by `outbox.transport` and `error`: recorded only when the application's `ObservationRegistry` has a meter handler, and only for rows that stored a `traceparent` - a trace aid, not a throughput figure |
 
@@ -2274,8 +2289,11 @@ The library is self-contained for consumer testing — no test-jar needed:
 column, no index, no new property that must be set, and the ops OAS fragment is
 the one of 1.13.0. Pods of both versions work on one table.
 
-- **A service without `opentmf.outbox.names`** sees no change: the same meters
-  with the same tags and values, the same statements.
+- **Every service** sees fourteen new series a pod: `opentmf.outbox.failed`,
+  `opentmf.outbox.wait` and `opentmf.outbox.send-slots.*` ("Metrics"). Every
+  meter of 1.13.0 stays, with its tags and values, and the statements behind the
+  gauges are the same. A rule or a test that takes in every meter by a prefix
+  (`opentmf_outbox_.*`) sees the new ones as well.
 - **A cancel or an unpark refuses in one case more:** when the calling
   transaction had read the row before and the row was relayed, claimed or
   cancelled since ("What an action on one row goes by"). The refusals are the

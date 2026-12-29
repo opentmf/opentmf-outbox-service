@@ -358,6 +358,62 @@ class OutboxMetricsTests {
     verify(relay, atLeastOnce()).isRunning();
   }
 
+  // ------------------------------------- the failed attempts, the wait, the send slots (1.14.0)
+
+  @Test
+  void theFailedAttemptsAndTheWait_areThereFromTheStart_atZero() {
+    assertThat(registry.find("opentmf.outbox.failed").counters())
+        .hasSize(6)
+        .allSatisfy(counter -> assertThat(counter.count()).isZero())
+        .extracting(
+            counter -> counter.getId().getTag("lane") + " " + counter.getId().getTag("outcome"))
+        .containsExactlyInAnyOrder(
+            "ordered retry", "ordered parked", "ordered dropped",
+            "concurrent retry", "concurrent parked", "concurrent dropped");
+    assertThat(registry.find("opentmf.outbox.wait").timers())
+        .hasSize(2)
+        .allSatisfy(timer -> assertThat(timer.count()).isZero())
+        .extracting(timer -> timer.getId().getTag("lane"))
+        .containsExactlyInAnyOrder("ordered", "concurrent");
+  }
+
+  @Test
+  void theSendSlots_readHowManyAreBusy_besideHowManyThereAre() {
+    OutboxConcurrentLane lane = new OutboxConcurrentLane(3, 10, false, Duration.ofSeconds(5));
+    metrics.watchSendSlots(lane);
+    assertThat(slots("busy")).isZero();
+    assertThat(slots("max")).isEqualTo(3d);
+
+    CountDownLatch gate = new CountDownLatch(1);
+    CountDownLatch sending = new CountDownLatch(2);
+    for (int i = 0; i < 2; i++) {
+      lane.submit(
+          () -> {
+            sending.countDown();
+            passed(gate);
+          });
+    }
+    passed(sending);
+    assertThat(slots("busy")).isEqualTo(2d);
+    assertThat(slots("max")).isEqualTo(3d);
+
+    gate.countDown();
+    await().atMost(Duration.ofSeconds(5)).until(() -> slots("busy") == 0d);
+    lane.close();
+  }
+
+  private double slots(String which) {
+    return registry.get("opentmf.outbox.send-slots." + which).gauge().value();
+  }
+
+  private static void passed(CountDownLatch latch) {
+    try {
+      assertThat(latch.await(10, TimeUnit.SECONDS)).isTrue();
+    } catch (InterruptedException ex) {
+      Thread.currentThread().interrupt();
+    }
+  }
+
   // ------------------------------------------------------ the meters by priority class (1.13.0)
 
   private static ClassCounts classCounts(long high, long normal, long low) {
