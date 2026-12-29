@@ -62,6 +62,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.opentmf.outbox.OutboxBooking;
@@ -735,6 +736,31 @@ class OutboxRelayWorkerTests {
         .onBooked(any(), any());
 
     relay(); // logged, never thrown out of the pass
+
+    assertThat(event.getAttempts()).isEqualTo(1);
+    assertThat(event.getLastError()).contains("receiver 503");
+    assertThat(event.getClaimedUntil()).isNull(); // booked: retried after its backoff
+    assertThat(rolledBack).isEqualTo(1); // the booking with the hook
+  }
+
+  /**
+   * A hook that throws the failure it was given - or any one exception object, again and again: the
+   * row is booked without the hook all the same, never sent once more every lease (1.14.0).
+   */
+  @ParameterizedTest
+  @EnumSource(Lane.class)
+  void aHookThatThrowsTheSendsOwnFailure_isBookedWithoutTheHook(Lane rowLane) {
+    OutboxEvent event = pending(1L, 0);
+    event.setLane(rowLane);
+    doThrow(new IllegalStateException("receiver 503")).when(publisher).deliver(event);
+    doAnswer(
+            inv -> {
+              throw inv.<OutboxBooking>getArgument(1).failure();
+            })
+        .when(publisher)
+        .onBooked(any(), any());
+
+    relay();
 
     assertThat(event.getAttempts()).isEqualTo(1);
     assertThat(event.getLastError()).contains("receiver 503");

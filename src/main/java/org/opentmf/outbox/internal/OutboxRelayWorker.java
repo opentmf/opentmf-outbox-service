@@ -1588,7 +1588,9 @@ class OutboxRelayWorker {
           row.event.getId(),
           row.event.getDestination(),
           refusedAgain);
-      failed.addSuppressed(refusedAgain);
+      if (refusedAgain != failed) { // a hook may throw the very failure it was given
+        failed.addSuppressed(refusedAgain);
+      }
       commit(via, () -> bookFailure(row, failed, false), ifFailed);
     }
   }

@@ -33,6 +33,14 @@ meters and the statements of 1.13.0. A service with names gets four more gauges 
   property, and the index of the names serves it; the statement took 0.14-0.18 s instead of
   0.11-0.12 s over 500,000 open rows.
 
+### Fixed
+
+- **A row whose booking hook throws the same exception object again was never booked** (since
+  1.9.0): a hook that rethrows the failure it is given, for example. A failure booking the hook
+  refuses is booked once more without the hook, so that the attempt counts and the row's budget ends
+  it; with one exception object for both refusals that last booking broke off, and the row was sent
+  again after every lease. It is booked now.
+
 ## 1.13.0 - 2026-12-28
 
 **For a service that adopts this version: paste the ops OAS fragment again.** It has one new
