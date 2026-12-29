@@ -72,6 +72,12 @@ itself. A cancel or an unpark refuses in one case more ("Fixed").
   it; with one exception object for both refusals that last booking broke off, and the row was sent
   again after every lease. It is booked now.
 
+### Dependencies
+
+- tmf630-toolkit 3.6.0 → 3.7.0 (an optional dependency, behind the ops endpoints' list filters).
+  The ops lists answer as before; the toolkit's new meters are for lists whose total it counts
+  itself, and theirs is counted by Spring Data.
+
 ## 1.13.0 - 2026-12-28
 
 **For a service that adopts this version: paste the ops OAS fragment again.** It has one new
