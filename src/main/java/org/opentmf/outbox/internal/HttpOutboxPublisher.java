@@ -1,6 +1,5 @@
 package org.opentmf.outbox.internal;
 
-import java.util.Locale;
 import java.util.Map;
 import lombok.extern.slf4j.Slf4j;
 import org.opentmf.outbox.OutboxClientProfileResolver;
@@ -101,36 +100,7 @@ class HttpOutboxPublisher implements OutboxPublisher {
    */
   @Override
   public String receiver(OutboxEvent event) {
-    return origin(event.getDestination());
-  }
-
-  /**
-   * {@code scheme://host[:port]} of an address, lower case, without its user info and without its
-   * scheme's default port - or {@code null} when it has no authority.
-   */
-  static String origin(String address) {
-    int scheme = address.indexOf("://");
-    if (scheme <= 0) {
-      return null;
-    }
-    int from = scheme + 3;
-    int to = from;
-    while (to < address.length() && "/?#".indexOf(address.charAt(to)) < 0) {
-      to++;
-    }
-    int userInfo = address.lastIndexOf('@', to - 1);
-    if (userInfo >= from) {
-      from = userInfo + 1;
-    }
-    if (from == to) {
-      return null;
-    }
-    String origin =
-        (address.substring(0, scheme + 3) + address.substring(from, to)).toLowerCase(Locale.ROOT);
-    String defaultPort = origin.startsWith("https://") ? ":443" : ":80";
-    return origin.endsWith(defaultPort)
-        ? origin.substring(0, origin.length() - defaultPort.length())
-        : origin;
+    return OutboxReceiverAddress.origin(event.getDestination());
   }
 
   @Override

@@ -195,6 +195,10 @@ public class OutboxAutoConfiguration {
               new OutboxNameReading(repository, properties.getNames()),
               clock));
     }
+    if (!properties.getReceivers().isEmpty()) { // without receivers no meter and no statement
+      metrics.byReceiver(
+          new OutboxReceiverMetrics(meters, repository, properties.getReceivers()));
+    }
     return metrics;
   }
 

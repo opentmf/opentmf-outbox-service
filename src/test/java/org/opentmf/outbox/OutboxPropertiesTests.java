@@ -343,4 +343,99 @@ class OutboxPropertiesTests {
     assertThat(named(names).getNamesProblem())
         .isEqualTo("kind 'order' is listed twice: a row counts under one name");
   }
+
+  private static String receiversProblem(Map<String, List<String>> receivers) {
+    OutboxProperties properties = new OutboxProperties();
+    properties.setReceivers(receivers);
+    String problem = properties.getReceiversProblem();
+    assertThat(VALIDATOR.validate(properties)).hasSize(problem == null ? 0 : 1);
+    return problem;
+  }
+
+  @Test
+  void receivers_bindWithTheirDestinations_andAreNoneByDefault() {
+    assertThat(new OutboxProperties().getReceivers()).isEmpty();
+    OutboxProperties bound =
+        new Binder(
+                new MapConfigurationPropertySource(
+                    Map.of(
+                        "opentmf.outbox.receivers.archive[0]", "https://archive.example.com",
+                        "opentmf.outbox.receivers.archive[1]", "adapter:Archive.v1",
+                        "opentmf.outbox.receivers.to-print[0]", "comm.print.v1")))
+            .bind("opentmf.outbox", OutboxProperties.class)
+            .get();
+
+    assertThat(bound.getReceivers())
+        .containsOnly(
+            entry("archive", List.of("https://archive.example.com", "adapter:Archive.v1")),
+            entry("to-print", List.of("comm.print.v1")));
+    assertThat(VALIDATOR.validate(bound)).isEmpty();
+  }
+
+  @Test
+  void twentyReceivers_andAHundredDestinations_areAccepted_oneMoreIsRefused() {
+    Map<String, List<String>> receivers = new LinkedHashMap<>();
+    for (int i = 1; i <= 20; i++) {
+      String topic = "topic-" + i + "-";
+      receivers.put(
+          "name-" + i, List.of(topic + 1, topic + 2, topic + 3, topic + 4, topic + 5));
+    }
+    assertThat(receiversProblem(receivers)).isNull();
+
+    receivers.put("name-20", List.of("a", "b", "c", "d", "e", "f"));
+    assertThat(receiversProblem(receivers)).isEqualTo("101 destinations, 100 at most");
+
+    receivers.put("name-21", List.of("g"));
+    assertThat(receiversProblem(receivers)).isEqualTo("21 names, 20 at most");
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"Archive", "https://archive.example.com", "a/b", "other", ""})
+  void aReceiversNameThatIsNotAPlainTagValue_orIsTheRests_isRefused(String name) {
+    assertThat(receiversProblem(Map.of(name, List.of("topic"))))
+        .startsWith("name '" + name + "' is not usable");
+  }
+
+  @Test
+  void aReceiverWithoutADestination_orWithOneNoRowCanHave_isRefused() {
+    Map<String, List<String>> noList = new LinkedHashMap<>();
+    noList.put("archive", null);
+    assertThat(receiversProblem(noList)).isEqualTo("name 'archive' lists no destination");
+    assertThat(receiversProblem(Map.of("archive", List.of())))
+        .isEqualTo("name 'archive' lists no destination");
+    assertThat(receiversProblem(Map.of("archive", List.of(" "))))
+        .isEqualTo("name 'archive' lists a blank destination");
+    assertThat(receiversProblem(Map.of("archive", Arrays.asList("topic", null))))
+        .isEqualTo("name 'archive' lists a blank destination");
+    assertThat(receiversProblem(Map.of("archive", List.of("t".repeat(200))))).isNull();
+    assertThat(receiversProblem(Map.of("archive", List.of("t".repeat(201)))))
+        .startsWith("name 'archive' lists a destination longer than 200 characters");
+  }
+
+  @Test
+  void aDestinationListedTwice_isRefused_alsoWhenItIsWrittenInAnotherWay() {
+    Map<String, List<String>> receivers = new LinkedHashMap<>();
+    receivers.put("archive", List.of("https://archive.example.com"));
+    receivers.put("search", List.of("HTTPS://user:secret@Archive.example.com:443/"));
+    assertThat(receiversProblem(receivers))
+        .isEqualTo(
+            "destination 'https://archive.example.com' is listed twice: a row counts under one"
+                + " name");
+
+    // a whole address beside its origin is another destination
+    receivers.put("search", List.of("https://archive.example.com/search"));
+    assertThat(receiversProblem(receivers)).isNull();
+  }
+
+  @Test
+  void noNamesAndNoReceiversAtAll_isLeftToTheirOwnConstraint() {
+    OutboxProperties properties = new OutboxProperties();
+    properties.setNames(null);
+    properties.setReceivers(null);
+    assertThat(properties.getNamesProblem()).isNull();
+    assertThat(properties.getReceiversProblem()).isNull();
+    assertThat(VALIDATOR.validate(properties))
+        .extracting(violation -> violation.getPropertyPath().toString())
+        .containsExactlyInAnyOrder("names", "receivers");
+  }
 }

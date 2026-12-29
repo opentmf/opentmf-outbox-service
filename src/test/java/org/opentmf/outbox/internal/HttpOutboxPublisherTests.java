@@ -228,44 +228,45 @@ class HttpOutboxPublisherTests {
 
   @Test
   void anOrigin_isSchemeHostAndPort_lowerCase_withoutUserInfoPathQueryOrFragment() {
-    assertThat(HttpOutboxPublisher.origin("http://h")).isEqualTo("http://h");
-    assertThat(HttpOutboxPublisher.origin("http://h/")).isEqualTo("http://h");
-    assertThat(HttpOutboxPublisher.origin("http://h:8080/a/b")).isEqualTo("http://h:8080");
-    assertThat(HttpOutboxPublisher.origin("http://h?x=1")).isEqualTo("http://h");
-    assertThat(HttpOutboxPublisher.origin("http://h#top")).isEqualTo("http://h");
-    assertThat(HttpOutboxPublisher.origin("HTTPS://Hub.Example/Cb"))
+    assertThat(OutboxReceiverAddress.origin("http://h")).isEqualTo("http://h");
+    assertThat(OutboxReceiverAddress.origin("http://h/")).isEqualTo("http://h");
+    assertThat(OutboxReceiverAddress.origin("http://h:8080/a/b")).isEqualTo("http://h:8080");
+    assertThat(OutboxReceiverAddress.origin("http://h?x=1")).isEqualTo("http://h");
+    assertThat(OutboxReceiverAddress.origin("http://h#top")).isEqualTo("http://h");
+    assertThat(OutboxReceiverAddress.origin("HTTPS://Hub.Example/Cb"))
         .isEqualTo("https://hub.example");
-    assertThat(HttpOutboxPublisher.origin("http://[::1]:9090/x")).isEqualTo("http://[::1]:9090");
+    assertThat(OutboxReceiverAddress.origin("http://[::1]:9090/x")).isEqualTo("http://[::1]:9090");
     // the user info never reaches a log line
-    assertThat(HttpOutboxPublisher.origin("https://user:secret@hub.example:8443/cb"))
+    assertThat(OutboxReceiverAddress.origin("https://user:secret@hub.example:8443/cb"))
         .isEqualTo("https://hub.example:8443");
-    assertThat(HttpOutboxPublisher.origin("http://@h/x")).isEqualTo("http://h");
+    assertThat(OutboxReceiverAddress.origin("http://@h/x")).isEqualTo("http://h");
     // an at sign in the path is the path's
-    assertThat(HttpOutboxPublisher.origin("https://hub.example/cb/a@b"))
+    assertThat(OutboxReceiverAddress.origin("https://hub.example/cb/a@b"))
         .isEqualTo("https://hub.example");
-    assertThat(HttpOutboxPublisher.origin("http://h/@x")).isEqualTo("http://h");
+    assertThat(OutboxReceiverAddress.origin("http://h/@x")).isEqualTo("http://h");
   }
 
   /** One host is one receiver, whether an address names its scheme's default port or not. */
   @Test
   void anOrigin_leavesItsSchemesDefaultPortOut() {
-    assertThat(HttpOutboxPublisher.origin("https://hub.example:443/cb"))
+    assertThat(OutboxReceiverAddress.origin("https://hub.example:443/cb"))
         .isEqualTo("https://hub.example");
-    assertThat(HttpOutboxPublisher.origin("HTTP://hub.example:80")).isEqualTo("http://hub.example");
-    assertThat(HttpOutboxPublisher.origin("http://[::1]:80/x")).isEqualTo("http://[::1]");
+    assertThat(OutboxReceiverAddress.origin("HTTP://hub.example:80"))
+        .isEqualTo("http://hub.example");
+    assertThat(OutboxReceiverAddress.origin("http://[::1]:80/x")).isEqualTo("http://[::1]");
     // the other scheme's default, and a port that only ends like one
-    assertThat(HttpOutboxPublisher.origin("http://h:443")).isEqualTo("http://h:443");
-    assertThat(HttpOutboxPublisher.origin("https://h:80")).isEqualTo("https://h:80");
-    assertThat(HttpOutboxPublisher.origin("https://h:8443")).isEqualTo("https://h:8443");
-    assertThat(HttpOutboxPublisher.origin("http://h:8080")).isEqualTo("http://h:8080");
+    assertThat(OutboxReceiverAddress.origin("http://h:443")).isEqualTo("http://h:443");
+    assertThat(OutboxReceiverAddress.origin("https://h:80")).isEqualTo("https://h:80");
+    assertThat(OutboxReceiverAddress.origin("https://h:8443")).isEqualTo("https://h:8443");
+    assertThat(OutboxReceiverAddress.origin("http://h:8080")).isEqualTo("http://h:8080");
   }
 
   @Test
   void anAddressWithoutAnAuthority_hasNoOrigin() {
-    assertThat(HttpOutboxPublisher.origin("http:///path")).isNull();
-    assertThat(HttpOutboxPublisher.origin("http://")).isNull();
-    assertThat(HttpOutboxPublisher.origin("comm.delivery.v1")).isNull();
-    assertThat(HttpOutboxPublisher.origin("://h")).isNull();
-    assertThat(HttpOutboxPublisher.origin("https://user@/path")).isNull();
+    assertThat(OutboxReceiverAddress.origin("http:///path")).isNull();
+    assertThat(OutboxReceiverAddress.origin("http://")).isNull();
+    assertThat(OutboxReceiverAddress.origin("comm.delivery.v1")).isNull();
+    assertThat(OutboxReceiverAddress.origin("://h")).isNull();
+    assertThat(OutboxReceiverAddress.origin("https://user@/path")).isNull();
   }
 }

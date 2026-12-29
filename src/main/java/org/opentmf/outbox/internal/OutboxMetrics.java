@@ -144,6 +144,9 @@ class OutboxMetrics implements SmartLifecycle {
   /** The meters by name, read after the gauges above; null without names. */
   private final AtomicReference<OutboxNameMetrics> byName = new AtomicReference<>();
 
+  /** The parked rows by receiver, read last; null without receivers. */
+  private final AtomicReference<OutboxReceiverMetrics> byReceiver = new AtomicReference<>();
+
   private final MeterRegistry registry;
   private final OutboxEventRepository repository;
   private final Duration refreshEvery;
@@ -261,6 +264,11 @@ class OutboxMetrics implements SmartLifecycle {
     byName.set(names);
   }
 
+  /** Has every refresh count the parked rows by receiver too, last ({@code receivers}, 1.14.0). */
+  void byReceiver(OutboxReceiverMetrics receivers) {
+    byReceiver.set(receivers);
+  }
+
   private Counter relayedOfClass(OutboxPriority priority) {
     return Counter.builder(PRIORITY_RELAYED)
         .tag(TAG_PRIORITY, priorityTag(priority))
@@ -376,7 +384,7 @@ class OutboxMetrics implements SmartLifecycle {
    * query timeout, so a database that does not answer becomes a FAILED refresh rather than a
    * stuck one. A failure leaves NaN (no value) until the next refresh succeeds, never reaches a
    * scrape, and lets {@code metrics-age} keep growing. The figures by name are read after these,
-   * whatever became of them, and fail alone.
+   * then the parked rows by receiver, whatever became of the ones before; each fails alone.
    */
   void refresh() {
     OutboxOptInIndexes optIns = indexes.get();
@@ -384,6 +392,14 @@ class OutboxMetrics implements SmartLifecycle {
       optIns.look();
     }
     refreshLanesAndClasses();
+    refreshNames();
+    OutboxReceiverMetrics receivers = byReceiver.get();
+    if (receivers != null) {
+      receivers.refresh();
+    }
+  }
+
+  private void refreshNames() {
     OutboxNameMetrics names = byName.get();
     if (names == null) {
       return;

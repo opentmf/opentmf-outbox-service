@@ -3,8 +3,8 @@ package org.opentmf.outbox.internal;
 import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.Map;
-import java.util.function.Function;
 import org.opentmf.outbox.OutboxPriority;
+import org.opentmf.outbox.OutboxPublisher.Lane;
 import org.opentmf.outbox.internal.OutboxEventRepository.KindCounts;
 import org.opentmf.outbox.internal.OutboxNameMetrics.KindRows;
 
@@ -26,24 +26,22 @@ class OutboxNameReading implements OutboxNameMetrics.Reading {
 
   @Override
   public List<KindRows> byKind(OffsetDateTime now) {
-    return rows(repository.countOpenByKind(kinds, now), row -> null);
+    return rows(repository.countOpenByKind(kinds, now));
   }
 
   @Override
   public List<KindRows> byKindAndClass(OffsetDateTime now) {
-    return rows(
-        repository.countOpenByKindAndClass(kinds, now),
-        row -> OutboxPriority.valueOf(row.getPriority()));
+    return rows(repository.countOpenByKindAndClass(kinds, now));
   }
 
-  private static List<KindRows> rows(
-      List<KindCounts> counts, Function<KindCounts, OutboxPriority> priority) {
+  private static List<KindRows> rows(List<KindCounts> counts) {
     return counts.stream()
         .map(
             row ->
                 new KindRows(
                     row.getKind(),
-                    priority.apply(row),
+                    row.getLane() == null ? null : Lane.valueOf(row.getLane()),
+                    row.getPriority() == null ? null : OutboxPriority.valueOf(row.getPriority()),
                     row.getDue(),
                     row.getHeld(),
                     row.getParked(),

@@ -12,23 +12,24 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import org.junit.jupiter.api.Test;
 import org.springframework.core.annotation.AnnotatedElementUtils;
 import org.springframework.data.jpa.repository.Query;
 
 /**
- * THE STATEMENTS OF THE RELAY WITHOUT PRIORITY CLASSES ARE THOSE OF THE PREVIOUS RELEASE, text for
- * text. The released jar of {@code previous-release.version} is read beside this build's classes:
- * every statement constant of the claim, the gauges, the prune and the unpark is the same string,
- * none added and none removed, and every query of the repository that the previous release had is
- * still there with the same text. So a service that takes this version and leaves {@code
- * opentmf.outbox.priority.enabled} off sends PostgreSQL what it sent before: the classes are read
- * by statements of their own ({@code OutboxPriorityClaimSql}, {@code OutboxPriorityGaugeSql}),
- * which run only with the switch on ({@code OutboxRelayWorkerTests}, and PostgreSQL's own log in
- * {@code OutboxLaneBookingStatementsIT}).
+ * THE STATEMENTS ARE THOSE OF THE PREVIOUS RELEASE, text for text. The released jar of {@code
+ * previous-release.version} is read beside this build's classes: every statement constant of the
+ * claims, the gauges, the prune, the unpark and the look at the indexes is the same string, none
+ * added and none removed, and every query of the repository that the previous release had is still
+ * there with the same text. So a service that takes this version and sets no new property sends
+ * PostgreSQL what it sent before.
  *
  * <p>A release that changes one of these statements on purpose names it here, with its reason.
+ * 1.14.0 changes one pair, the count by name ({@code OutboxNameGaugeSql}, sent only with {@code
+ * opentmf.outbox.names} set): it gives the lane as well, for the gauges by name and lane. The lane
+ * is all that differs, and this holds that too.
  */
 class PreviousReleaseStatementsIT {
 
@@ -36,17 +37,23 @@ class PreviousReleaseStatementsIT {
       List.of(
           "org.opentmf.outbox.internal.OutboxClaimSql",
           "org.opentmf.outbox.internal.OutboxGaugeSql",
+          "org.opentmf.outbox.internal.OutboxIndexSql",
+          "org.opentmf.outbox.internal.OutboxPriorityClaimSql",
+          "org.opentmf.outbox.internal.OutboxPriorityGaugeSql",
           "org.opentmf.outbox.internal.OutboxPruneSql",
+          "org.opentmf.outbox.internal.OutboxSkippingClaimSql",
           "org.opentmf.outbox.internal.OutboxUnparkSql");
 
+  private static final String BY_NAME = "org.opentmf.outbox.internal.OutboxNameGaugeSql";
+
+  /** The queries of the count by name, the ones this release changes. */
+  private static final String CHANGED = "^countOpenByKind(AndClass)?\\(";
+
   /**
-   * What this release adds: the claims and gauges by priority class; the claims of a pod that
-   * leaves rows; and, asked for only while its feature is switched on ({@code
-   * OutboxOptInIndexesTests}, {@code OutboxNameMetricsTests}), the count by name and the look at
-   * the indexes.
+   * What this release adds: the count of the parked rows by receiver, sent only while {@code
+   * opentmf.outbox.receivers} names one ({@code OutboxMetersStayIT} counts the statements).
    */
-  private static final String ADDED =
-      "ByPriority|ByClass|PastSkipped|^countOpenByKind(AndClass)?\\(|^findIndexes\\(";
+  private static final String ADDED = "^countParkedByReceiver\\(";
 
   private static final String REPOSITORY = "org.opentmf.outbox.internal.OutboxEventRepository";
 
@@ -117,6 +124,24 @@ class PreviousReleaseStatementsIT {
     return byMethod;
   }
 
+  /** A count by name with what this release put in taken out again: the lane, nothing else. */
+  private static String withoutTheLane(String sql) {
+    return sql.replaceFirst(" *(case when lane = [^\n]*|cast\\(null as varchar\\)) as lane,\n", "")
+        .replaceFirst("group by 1, 3$", "group by 1");
+  }
+
+  @Test
+  void theCountByName_isThatOfThePreviousRelease_butForTheLane() throws Exception {
+    try (PreviousRelease previous = previousRelease()) {
+      Map<String, String> then = constants(previous.loadClass(BY_NAME));
+      Map<String, String> now = constants(Class.forName(BY_NAME));
+      assertThat(then).as("the previous release's counts by name").hasSize(2);
+      assertThat(now).as("changed on purpose").isNotEqualTo(then);
+      now.replaceAll((name, sql) -> withoutTheLane(sql));
+      assertThat(now).isEqualTo(then);
+    }
+  }
+
   @Test
   void theStatementConstants_areThoseOfThePreviousRelease_textForText() throws Exception {
     try (PreviousRelease previous = previousRelease()) {
@@ -140,11 +165,15 @@ class PreviousReleaseStatementsIT {
       assertThat(then).as("the repository is read from the released jar").isNotSameAs(now);
       Map<String, String> before = queries(then);
       assertThat(before).as("the queries of the previous release").hasSizeGreaterThan(10);
-      assertThat(queries(now))
-          .as("every query the previous release ran, unchanged")
+      Map<String, String> after = queries(now);
+      after.replaceAll(
+          (method, sql) ->
+              Pattern.compile(CHANGED).matcher(method).find() ? withoutTheLane(sql) : sql);
+      assertThat(after)
+          .as("every query the previous release ran, unchanged but for the lane of the names")
           .containsAllEntriesOf(before);
-      assertThat(queries(now).keySet())
-          .as("what this release adds runs with an opt-in, or only while the pod leaves rows")
+      assertThat(after.keySet())
+          .as("what this release adds runs with an opt-in")
           .filteredOn(method -> !before.containsKey(method))
           .allSatisfy(method -> assertThat(method).containsPattern(ADDED));
     }

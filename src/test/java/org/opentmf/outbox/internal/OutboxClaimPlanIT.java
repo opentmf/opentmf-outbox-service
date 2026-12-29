@@ -77,6 +77,8 @@ class OutboxClaimPlanIT {
           Map.entry("parkedFrom", "timestamptz"),
           Map.entry("parkedTo", "timestamptz"),
           Map.entry("reference", "varchar"),
+          Map.entry("addressA", "varchar"),
+          Map.entry("addressB", "varchar"),
           Map.entry("namespace", "int"),
           Map.entry("keys", "varchar"),
           Map.entry("ids", "varchar"),
@@ -556,6 +558,59 @@ class OutboxClaimPlanIT {
     }
   }
 
+  /** The count of the parked rows by receiver, with two addresses configured (1.14.0). */
+  private static final String PARKED_BY_RECEIVER =
+      OutboxReceiverGaugeSql.PARKED.replace(":addresses", ":addressA, :addressB");
+
+  private static final Map<String, String> TWO_ADDRESSES =
+      Map.of("addressA", "'https://hub'", "addressB", "'topic'");
+
+  /**
+   * The count by receiver reads the parked rows themselves - no index holds their text - but finds
+   * them through a partial index over the parked rows, under both plan modes: never a relayed one.
+   */
+  private static void assertParkedByReceiver(String state, long bufferBound) throws Exception {
+    List<String> parkedRows = List.of("ix_outbox_parked", "ix_outbox_parked_lane");
+    assertIndexedOnly(state + " by receiver", PARKED_BY_RECEIVER, TWO_ADDRESSES, parkedRows);
+    for (String mode : PLAN_MODES) {
+      JsonNode explained = explain(PARKED_BY_RECEIVER, mode, TWO_ADDRESSES);
+      JsonNode plan = explained.get("Plan");
+      long buffers =
+          plan.get("Shared Hit Blocks").asLong() + plan.get("Shared Read Blocks").asLong();
+      System.out.printf(
+          "PLAN-FIGURES: parked by receiver | %s | %s | %d buffers %.2f ms%n",
+          state, mode, buffers, explained.get("Execution Time").asDouble());
+      assertThat(buffers)
+          .as("%s by receiver, %s: buffers", state, mode)
+          .isLessThanOrEqualTo(bufferBound);
+    }
+  }
+
+  @Test
+  @Order(0)
+  void theCountByReceiver_idle_neverReadsTheRelayedRows() throws Exception {
+    assertParkedByReceiver("idle", IDLE_BUFFER_BOUND);
+  }
+
+  @Test
+  @Order(3)
+  void theCountByReceiver_with20kParkedRows_readsOnlyThose() throws Exception {
+    execute(
+        """
+        insert into outbox (aggregate_type, aggregate_id, event_type, destination, payload,
+          created_on, attempts, next_attempt_on, parked_on, lane, last_error)
+        select 'gauge', 'a', 'e', 'https://hub/' || g, '{}', now(), 5, now(), now(),
+          case when g % 2 = 0 then 'CONCURRENT' else 'ORDERED' end,
+          case when g % 2 = 0 then 'TerminalOutboxException' else 'BadGateway' end || ': no'
+        from generate_series(1, 20000) g""");
+    try {
+      // a parked row at most, and its index: the relayed history is 14,286 pages
+      assertParkedByReceiver("20,000 parked", 1_000);
+    } finally {
+      execute("delete from outbox where aggregate_type = 'gauge'");
+    }
+  }
+
   /**
    * The gauges with a 100,000-row PENDING backlog (one key, its head in flight): still no
    * sequential scan; their cost grows with the open rows only - the figures are printed.
@@ -898,6 +953,7 @@ class OutboxClaimPlanIT {
     assertIndexedOnly(state + " parked", OutboxGaugeSql.PARKED, now, openRows);
     assertIndexedOnly(state + " open-since", OutboxGaugeSql.OPEN_SINCE, now, openRows);
     assertIndexedOnly(state + " in-flight", OutboxGaugeSql.IN_FLIGHT, now, openRows);
+    assertIndexedOnly(state + " by receiver", PARKED_BY_RECEIVER, TWO_ADDRESSES, openRows);
     // the cross-pod re-check, the bookkeeping by primary key, the bulk operations
     String heads;
     String stamps;

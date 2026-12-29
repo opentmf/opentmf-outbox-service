@@ -711,6 +711,8 @@ opentmf:
         low: 10              # percent kept for LOW
     names: {}                # count the waiting rows by names of your own (1.13.0), e.g.
                              #   orders: [productOrder, serviceOrder]   - a name: its kinds
+    receivers: {}            # count the parked rows by receivers you name (1.14.0), e.g.
+                             #   archive: ["https://archive.example.com"]  - its destinations
     maintenance:             # the bounded bulk operations: prune, unpark by filter
       batch-size: 5000       # rows per batch - each its own short transaction
       time-budget: 10s       # one call stops after this and says more remain
@@ -768,6 +770,7 @@ opentmf:
 | `priority.reserved-share.normal` | `int` | `20` | Percent of the claimed rows kept for `NORMAL` while it has rows due, over consecutive claims. 1-99 (validated at boot). |
 | `priority.reserved-share.low` | `int` | `10` | The same for `LOW`. 1-99, and the two together below 100: the rest is `HIGH`'s (validated at boot). |
 | `names.<name>` | list of `String` | none | The `aggregateType`s whose waiting rows are counted under `<name>` (1.13.0; see "Waiting rows by name"). At most 20 names. Needs the index of `db/changelog/opentmf-outbox-names.sql`: without it the meters read NaN. None = no meter, no query, no index. |
+| `receivers.<name>` | list of `String` | none | The destinations whose parked rows are counted under `<name>`, by cause (1.14.0; see "Parked rows by receiver"). An http(s) address with nothing behind its host and port stands for every address there; anything else is compared exactly. At most 20 names and 100 destinations. None = no meter, no query. |
 | `maintenance.batch-size` | `int`    | `5000`  | Rows per batch of a bulk operation (prune, unpark by filter); each batch is its own transaction, no entity loaded. |
 | `maintenance.time-budget` | `Duration` | `10s` | One bulk call runs batches until none are left or this is spent - it is not one batch per call; the answer says `moreToPrune` / `moreToUnpark` and the caller calls again. Set it below any statement or call limit on the prune's path. |
 | `ops-endpoints`  | `boolean`  | `true`  | `false` removes the library's `/ops` controller entirely. A `@ConditionalOnProperty` key read at boot, not a bound field. |
@@ -812,6 +815,9 @@ each gauge by class, each over a class index.
 - **By name (1.13.0), only with `opentmf.outbox.names` set:** the waiting rows under names
   the service gives to groups of `aggregateType`s - "Waiting rows by name". They are read
   after the gauges above, in the same schedule, and fail alone.
+- **By receiver (1.14.0), only with `opentmf.outbox.receivers` set:** the parked rows by
+  the receiver they wait for and why they were given up - "Parked rows by receiver". Read
+  last, in the same schedule; it fails alone too.
 - **Measured** with 1,000,000 relayed rows: idle, each query 0.1–0.9 ms. With 100,000
   rows pending, the pending count reads its index in about 7 ms (it grows with the
   OPEN rows only); the other three stay under 1 ms. Those were the 1.3.0 figures; the
@@ -841,7 +847,9 @@ each gauge by class, each over a class index.
 | `opentmf.outbox.name.held` | gauge by `name` | Rows not deliverable yet and not parked: their hold (`releaseAt`) or their backoff has not passed (1.13.0, names given) |
 | `opentmf.outbox.name.parked` | gauge by `name` | Rows parked (1.13.0, names given) |
 | `opentmf.outbox.name.relay-lag` | gauge by `name` | Seconds the name's oldest DUE row has been deliverable, counted from its append or the end of its hold; 0 without one (1.13.0, names given). Unlike `relay-lag` by lane it leaves parked rows and rows backing off out |
+| `opentmf.outbox.name.lane.due`, `.held`, `.parked`, `.relay-lag` | gauges by `name` and `lane` | The same four for each lane, `ordered` and `concurrent` (1.14.0, names given): the two lanes of a name are always its whole, both come from one reading |
 | `opentmf.outbox.name.priority.due`, `.held`, `.parked`, `.relay-lag` | gauges by `name` and `priority` | The same four for the CONCURRENT rows of each class (1.13.0, names given and classes on) |
+| `opentmf.outbox.receiver.parked` | gauge by `receiver` and `cause` | Rows parked, both lanes, by the name the service gives the receiver (`other` = no name lists it) and why they were given up: `refused`, `gaveUp` or `unknown` (1.14.0, receivers given) |
 | `opentmf.outbox.relayed`   | counter | Successful relays, tagged by `destination`         |
 | `opentmf.outbox.dropped`   | counter | Rows given up by a publisher's DROP policy, tagged by `destination` (never counted as relayed) |
 | `opentmf.outbox.attempts`  | summary | Delivery attempts a relayed row took               |
@@ -1523,6 +1531,13 @@ opentmf:
   names together are always the whole. Rows written before the upgrade are
   counted too: nothing is stored on a row. The meters are in "Metrics",
   `opentmf.outbox.name.*`; the ones by lane keep their names, tags and values.
+- **By lane too (1.14.0):** `opentmf.outbox.name.lane.*` give the same four by
+  name and lane, `ordered` or `concurrent`, a row stamped before 1.3.0 counting
+  as `ordered`. They come from the reading behind the figures by name, which are
+  their sum (the lag: the longer one), so the two never disagree. Eight series
+  for each name and each pod, `other` included. It is the same one statement over
+  the same index, with the lane in its grouping: over 500,000 open rows it took
+  0.14-0.18 s instead of 0.11-0.12 s.
 - **With the priority classes on,** `opentmf.outbox.name.priority.*` give the
   same four by name and class, for the CONCURRENT lane, the one whose claim
   reads a class.
@@ -1606,6 +1621,91 @@ rows lay scattered over all of it, two thirds of them ORDERED:
 generic plans, on fresh statistics, on statistics taken while nothing was open
 and on a table never analysed (there the open rows are read beside it) - and that
 no other statement of the library ever reads it.
+
+### Parked rows by receiver (1.14.0)
+
+`opentmf.outbox.parked` says that rows are parked, not where they were going or
+why they stopped. A service can name its receivers and see both:
+
+```yaml
+opentmf:
+  outbox:
+    receivers:
+      archive: ["https://archive.example.com"]
+      events: [comm.delivery.v1, comm.outcome.v1]
+      party: ["adapter:party"]
+```
+
+That is one gauge, `opentmf.outbox.receiver.parked`, by `receiver` and `cause`,
+over both lanes. Nothing else is needed: no index, no changeset, no column.
+Rows parked before the upgrade are counted too.
+
+**The receiver** is a name from this list and never anything of a row, so an
+address with its path, its query or an id in it cannot become a label.
+
+- An http(s) address with **nothing behind its host and port** stands for every
+  address there, whatever the path: `https://archive.example.com` counts
+  `https://archive.example.com/documents/4711`. Upper or lower case, user info
+  and the scheme's default port make no difference; another scheme or another
+  port is another receiver.
+- **Anything else is compared exactly:** a topic, a destination of a publisher
+  of the service's own, or a whole address with its path. A whole address on the
+  list goes before its host's entry.
+- **Every other row counts under `other`,** so the names together are always
+  every parked row.
+- **The bound:** 20 names and 100 destinations at most. A name follows the rules
+  of "Waiting rows by name", and a destination is listed once. A list that breaks
+  a rule refuses the start, saying which. With `other` and three causes that is
+  63 series for a pod at most, all there from the start.
+
+**The cause** is read from the type name of the failure that parked the row. The
+relay stores it at the start of `last_error`, in the booking that parks the row.
+
+| `cause` | The row was parked because |
+|---|---|
+| `refused` | a repeat cannot change the answer: a `TerminalOutboxException`, or a type of the service's own whose name ends so (`ShopTerminalOutboxException`) |
+| `gaveUp` | every attempt was used: any other failure |
+| `unknown` | the stored text does not begin with a failure's type name |
+
+- **A subclass of `TerminalOutboxException` with another ending reads `gaveUp`:**
+  only the name is stored. End its name in `TerminalOutboxException`.
+- **A 4xx through the library's own HTTP publisher reads `gaveUp`,** not
+  `refused`: that publisher retries every answer that is not a 2xx, a 400 as
+  well, until the attempts are used. Only a publisher that throws
+  `TerminalOutboxException` tells the two apart.
+- **`unknown` appears** when a service's own `OutboxFailureText` stores a text
+  without the type name - `OutboxFailureText.typed` keeps it -, when a failure's
+  type is named neither `...Exception` nor `...Error`, or when a row was parked
+  by hand. The ops views call the same texts `unclassified`.
+
+**It fails alone.** It is read last, after the gauges by lane and by name, on
+their schedule (`metrics-refresh`) and under the same limit of 5 seconds. A
+reading that fails or runs into the limit leaves this meter NaN until the next
+one succeeds, writes a WARN line, and changes no other gauge's value;
+`opentmf.outbox.parked` still shows the total by lane. A scrape never reads the
+database.
+
+**What it costs - measured** on PostgreSQL 18.6 with its default settings, on a
+developer machine whose memory held most of the table: 3,000,000 rows of about
+1 kB, 3.9 GB. The first run after the change, then the range of four more:
+
+| Parked rows | Their addresses | First | Then |
+|---|---|---|---|
+| 100 | ten at most | 3 ms | about 1 ms |
+| 100,000 | ten at most | 0.16 s | 0.12 s |
+| 500,000 | ten at most | 0.47 s | 0.41-0.42 s |
+| 500,000 | each row its own | 3.5 s | 3.1-3.3 s |
+
+- **It reads the parked rows themselves,** because no index holds `last_error`:
+  500,000 of them were 1.4 GB of pages. It finds them through the index over the
+  parked rows, so the cost grows with them and never with the relayed history.
+- **Not measured: a table that is not in memory,** on a disk of any kind. It is
+  slower there. A very large parked backlog can then pass the limit of 5
+  seconds: this meter reads NaN, while the total by lane still shows.
+- **Every pod reads it,** at every `metrics-refresh`, as the other gauges.
+
+`OutboxClaimPlanIT` pins the statement to an index over the parked rows, under
+custom and generic plans, on a table without a parked row and with 20,000.
 
 ### The indexes of an opt-in (1.13.0)
 
@@ -2139,6 +2239,27 @@ The library is self-contained for consumer testing — no test-jar needed:
   lease, lane, backlog and onboarding ITs — the contracts above are pinned there, so a consumer gap
   is a red library build, not a discovery after the cut.
 
+### Upgrading to 1.14.0
+
+**From 1.13.0 there is nothing to do but take the version:** no changeset, no
+column, no index, no new property that must be set, and the ops OAS fragment is
+the one of 1.13.0. Pods of both versions work on one table.
+
+- **A service without `opentmf.outbox.names`** sees no change: the same meters
+  with the same tags and values, the same statements.
+- **A service with names** gets four more gauges by itself,
+  `opentmf.outbox.name.lane.*`: eight series for each name and each pod, `other`
+  included. The gauges by name keep their names, tags and values, so an alert
+  rule or a dashboard over them reads what it read. A rule or a test that takes
+  in every meter by a prefix (`opentmf_outbox_name_.*`) sees the new ones as well.
+- **To see the parked rows by receiver and cause,** set
+  `opentmf.outbox.receivers` - "Parked rows by receiver".
+
+**A service that keeps a list of the library's loggers** adds
+`org.opentmf.outbox.internal.OutboxReceiverMetrics` once it names receivers.
+
+A service that comes from before 1.13.0 follows the steps below too.
+
 ### Upgrading to 1.13.0
 
 Two things change in the relay by themselves; the priority classes and the
@@ -2610,6 +2731,7 @@ Accepted survivors, each reviewed:
 | `OutboxSlowReceivers` (1.13.0) | `succeeded` / `failedFast` / `widened` / `endUnlessHeardSince` returning true; `failed`'s `failures > 0` boundary | Log-only: the return value decides the WARN line and a recount of the gauge, which counts the same receivers again. `widened` also starts a limited receiver's run of slow failures over, which nothing reads before the limit ends, and its end starts the run over too |
 | `OutboxSlowReceivers` (1.13.0) | `heardSince` / `endUnlessHeardSince` `>` vs `>=`; `forgetTheSilent` `<=` vs `<` | Equivalent: the two differ only when a receiver was heard of at the very nanosecond the silence ends, or with exactly 1,000 receivers kept |
 | `OutboxOptInIndexes.priorityShapes` (1.13.0) | returns an empty map | Read once, as the enum of the features loads - before PIT puts the mutant in. `OutboxOptInIndexesTests` asserts the four names and their shapes |
+| `OutboxReceiverAddress.forms` (1.14.0) | `>` vs `>=` where an entry's port is looked for | Equivalent: a colon never stands where the `//` or the `]` of the same address does |
 
 `NO_COVERAGE` entries (the Kafka publisher bean method, the lambda of the Kafka publisher's
 transactional send) are exercised by the Testcontainers ITs, which the posture deliberately
