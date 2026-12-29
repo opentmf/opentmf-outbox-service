@@ -77,7 +77,7 @@
 
     <!-- The release the invariants suite runs a pod of beside this build's (the invariants
          profile copies its jar): the latest one released. -->
-    <previous-release.version>1.12.0</previous-release.version>
+    <previous-release.version>1.13.0</previous-release.version>
     <!-- The SQL parsers an application may have beside the library (copied, never a dependency):
          the version Spring Data JPA builds against, and the older one still met transitively. -->
     <jsqlparser.version>5.4</jsqlparser.version>
