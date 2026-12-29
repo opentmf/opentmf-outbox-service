@@ -558,31 +558,25 @@ class PriorityIT {
   }
 
   /**
-   * P10: THE COLUMN ARRIVES UNDER A POD OF THE PREVIOUS RELEASE, as in a rolling upgrade: its
-   * pooled connections hold statements prepared on the table without it. A server-prepared
-   * statement that returns the whole row then fails ONCE per connection ("cached plan must not
-   * change result type"): a claim that fails runs again, a booking that fails behind a send that
-   * succeeded leaves the row to its lease, and it is sent once more. No row is lost, none parks.
-   * Runs last: Liquibase remembers in the JVM that a changelog is up to date, so no later scenario
-   * would build again what this one takes back.
+   * P10: A COLUMN ARRIVES UNDER A POD OF THE PREVIOUS RELEASE, as in a rolling upgrade to a release
+   * that adds one: its pooled connections hold statements prepared on the table without it. A
+   * server-prepared statement that returns the whole row then fails ONCE per connection ("cached
+   * plan must not change result type"): a claim that fails runs again, a booking that fails behind
+   * a send that succeeded leaves the row to its lease, and it is sent once more. No row is lost,
+   * none parks. The column is one no release knows, so the cell holds for every previous release.
+   * Runs last, for it changes the table.
    */
   @Test
   @Order(Integer.MAX_VALUE)
-  void p10_theColumnAddedUnderAPodOfThePreviousRelease_losesNoRow_andSendsSomeTwice() {
+  void p10_aColumnAddedUnderAPodOfThePreviousRelease_losesNoRow_andSendsSomeTwice() {
     try (Scenario s = Scenario.start("P10-column-under-load", 0)) {
-      s.startPod("pod-migrate").close(); // the schema of this release...
-      Scenario.sql("alter table outbox drop column priority"); // ...taken back to the previous one
-      Scenario.sql(
-          "delete from databasechangelog where id = 'priority-001-claim-and-gauge-indexes'");
-      try {
-        s.startPreviousReleasePod("pod-previous", "inv:p10/;latency=PT0.02S;lease=PT5S");
-        Scenario.insertConcurrent("inv:p10/", 1_500, 1);
-        await()
-            .atMost(Duration.ofSeconds(60))
-            .until(() -> Scenario.count("relayed_on is not null") >= 500);
-      } finally {
-        Scenario.sql("alter table outbox add column if not exists priority varchar(16)");
-      }
+      s.startPod("pod-migrate").close(); // the schema, for the pod that does not migrate
+      s.startPreviousReleasePod("pod-previous", "inv:p10/;latency=PT0.02S;lease=PT5S");
+      Scenario.insertConcurrent("inv:p10/", 1_500, 1);
+      await()
+          .atMost(Duration.ofSeconds(60))
+          .until(() -> Scenario.count("relayed_on is not null") >= 500);
+      Scenario.sql("alter table outbox add column of_a_later_release varchar(16)");
       long relayedBefore = Scenario.count("relayed_on is not null");
       Findings f = s.finish(END, Expect.strict().atLeastOnce().skipStarvation());
       Map<Long, Integer> sends = new HashMap<>();
@@ -605,6 +599,8 @@ class PriorityIT {
         f.add("P10", "%d of the 1500 rows were sent".formatted(sends.size()));
       }
       f.assertNone();
+    } finally {
+      Scenario.sql("alter table outbox drop column if exists of_a_later_release");
     }
   }
 
@@ -614,7 +610,8 @@ class PriorityIT {
    * for the flood in front of them. Under a second flood the changelog's statements build the
    * indexes: the pod goes over by itself and HIGH rows leave first. One index is dropped: it goes
    * back, and HIGH rows wait again. No row is lost, sent twice or out of its key's order on the
-   * way. Late in the class, as P10: what it drops, no later scenario would build again.
+   * way. Late in the class: Liquibase remembers in the JVM that a changelog is up to date, so what
+   * this drops no later scenario would build again.
    */
   @Test
   @Order(Integer.MAX_VALUE - 1)
