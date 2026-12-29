@@ -33,7 +33,23 @@ meters and the statements of 1.13.0. A service with names gets four more gauges 
   property, and the index of the names serves it; the statement took 0.14-0.18 s instead of
   0.11-0.12 s over 500,000 open rows.
 
+- **A cancel that takes a row only while it is parked:**
+  `OutboxMaintenanceService.cancelParked(id, parkedOn)`. It closes the row only if it is parked and
+  has been since exactly the instant the caller read. A row that was given back since, or given back
+  and parked again, is refused with the new `OutboxRowNotParkedException`, an
+  `IllegalStateException` that carries the row's present `parkedOn`; relayed, cancelled and unknown
+  rows are refused as by `cancel(id)`, which stays as it is. Pass `parkedOn` as it was read, to the
+  microsecond: a value cut to milliseconds is refused. A Java call only, no ops route.
+
 ### Fixed
+
+- **A cancel or an unpark went by an old picture of the row when its transaction had read the row
+  before** (since 1.1.0, whose lock on the row was to rule this out). A transaction that listed or
+  inspected a row and then cancelled it judged the values it had read first: a row relayed, or
+  claimed by a relay, between the two - one on hold whose hold had just ended, say - was cancelled
+  without a refusal, and the caller was told that nothing had left. Both calls now read the row
+  again under its lock - one more read by primary key - and refuse as documented. Calls without an
+  earlier read, the ops routes among them, were right and answer as before.
 
 - **A row whose booking hook throws the same exception object again was never booked** (since
   1.9.0): a hook that rethrows the failure it is given, for example. A failure booking the hook

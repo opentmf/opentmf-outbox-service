@@ -2017,6 +2017,35 @@ reference)` from your own ops code).
 - **A row parked by a `TerminalOutboxException`** (a refused body, say) comes back
   parked on its first attempt unless the cause was fixed.
 
+**Cancel a row only while it is parked (1.14.0)**, for an administrator who has looked at a
+parked row and decides that it is not to be sent any more. Between the look and the decision
+somebody else can give the row back; `cancel(id)` would then close a row that is due again.
+`OutboxMaintenanceService.cancelParked(id, parkedOn)` closes the row only if it is parked and has
+been since exactly the instant the caller saw:
+
+```java
+OutboxRowView seen = maintenance.inspect(id);          // or a row of maintenance.list(...)
+maintenance.cancelParked(seen.id(), seen.parkedOn());  // later, perhaps in another request
+```
+
+- **What it refuses.** A row that is not parked any more, or that was given back and parked again,
+  with `OutboxRowNotParkedException`; its `parkedOn()` is the present value, null when the row is
+  not parked. A relayed, a cancelled and an unknown row as `cancel(id)` does. The new exception is
+  an `IllegalStateException` too, so code that maps those to 409 needs nothing.
+- **Pass `parkedOn` as you read it.** The database keeps microseconds and the comparison is exact.
+  Through JSON, carry the string unchanged: a JavaScript `Date`, an epoch in milliseconds or a
+  floating-point number cuts it, and the row is then refused. The offset it is written with does
+  not matter.
+- **`cancel(id)` stays what it was:** it closes a row that waits for its next attempt as well.
+- **In Java only.** The ops surface has no route for it, so the OAS fragment is unchanged; a
+  service that offers it over HTTP maps a route of its own to the call.
+
+**What an action on one row goes by (1.14.0).** `cancel`, `cancelParked` and `unpark` lock the row
+and then judge it as it is, also when the caller's own transaction has listed or inspected it
+before. From 1.1.0 to 1.13.0 such a transaction acted on what it had read: a row relayed or claimed
+in between was cancelled without a refusal. A caller that already handles the refusals changes
+nothing.
+
 **The list's total count on a large table.** The TMF630 list pages with a total count
 over its filter. Measured on 5,000,000 rows (120,000 open):
 
@@ -2247,6 +2276,10 @@ the one of 1.13.0. Pods of both versions work on one table.
 
 - **A service without `opentmf.outbox.names`** sees no change: the same meters
   with the same tags and values, the same statements.
+- **A cancel or an unpark refuses in one case more:** when the calling
+  transaction had read the row before and the row was relayed, claimed or
+  cancelled since ("What an action on one row goes by"). The refusals are the
+  ones those calls always had.
 - **A service with names** gets four more gauges by itself,
   `opentmf.outbox.name.lane.*`: eight series for each name and each pod, `other`
   included. The gauges by name keep their names, tags and values, so an alert

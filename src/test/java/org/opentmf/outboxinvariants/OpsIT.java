@@ -1,13 +1,17 @@
 package org.opentmf.outboxinvariants;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
 
 import java.time.Duration;
+import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 import org.opentmf.outbox.OutboxMaintenanceService;
 import org.opentmf.outbox.OutboxRowInFlightException;
+import org.opentmf.outbox.OutboxRowNotParkedException;
 import org.opentmf.outbox.OutboxStateFilter;
 import org.opentmf.outboxinvariants.Receiver.Script;
 import org.opentmf.outboxinvariants.Receiver.Step;
@@ -106,6 +110,40 @@ class OpsIT {
                 .formatted(waitingInFlight, claimedWhenInspected));
       }
       f.assertNone();
+    }
+  }
+
+  /**
+   * In a rolling upgrade an administrator reaches a pod of the previous release, and that pod gives
+   * the row back; the cancel only while parked, asked of a pod of this build with what was read
+   * before, then closes nothing. The row is on hold, so that no relay sends it meanwhile.
+   */
+  @Test
+  void aRowGivenBackByAPodOfThePreviousRelease_isNotCancelledAsParked() {
+    try (Scenario s = Scenario.start("S-cancel-parked-beside-previous", 1)) {
+      long id =
+          Long.parseLong(
+              Scenario.sql1(
+                  """
+                  insert into outbox (aggregate_type, aggregate_id, event_type, destination,
+                    payload, created_on, attempts, next_attempt_on, lane, release_at, parked_on)
+                  values ('it', 'a', 'it.parked.v1', 'inv:cancel-parked/a', '{}', now(), 10, now(),
+                    'CONCURRENT', now() + interval '1 hour', now()) returning id\
+                  """));
+      OutboxMaintenanceService ops = s.pod(0).maintenance();
+      OffsetDateTime seen = ops.inspect(id).parkedOn();
+      assertThat(seen).isNotNull();
+
+      s.startPreviousReleasePod(
+          "pod-previous", "inv:cancel-parked/", "it.child.unpark=" + id);
+
+      assertThat(ops.inspect(id).parkedOn()).as("given back by the previous release").isNull();
+      assertThatThrownBy(() -> ops.cancelParked(id, seen))
+          .isInstanceOf(OutboxRowNotParkedException.class);
+      assertThat(ops.inspect(id).cancelledOn()).isNull();
+
+      ops.cancel(id); // as ever: a row that waits
+      s.finish(Duration.ofSeconds(60), Expect.strict()).assertNone();
     }
   }
 

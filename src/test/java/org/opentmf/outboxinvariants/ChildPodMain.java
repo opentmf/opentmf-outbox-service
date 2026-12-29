@@ -1,16 +1,19 @@
 package org.opentmf.outboxinvariants;
 
 import java.time.Duration;
+import org.opentmf.outbox.OutboxMaintenanceService;
 import org.opentmf.outbox.OutboxPublisher.Lane;
 import org.opentmf.outboxinvariants.Receiver.Script;
 import org.opentmf.outboxinvariants.Receiver.Step;
 import org.springframework.boot.builder.SpringApplicationBuilder;
+import org.springframework.context.ConfigurableApplicationContext;
 
 /**
  * The child pod's main: scripts its receiver from {@code -Dit.child.script}, starts the pod and
  * waits to be killed. The spec is {@code prefix;key=value;...} with {@code
  * lane=ORDERED|CONCURRENT}, {@code lease=ISO-8601}, {@code latency=ISO-8601}, {@code
- * steps=OK|HOLD|...}, {@code hookHolds}.
+ * steps=OK|HOLD|...}, {@code hookHolds}. With {@code --it.child.unpark=<id>} it gives that parked
+ * row back before it says it is ready.
  */
 public final class ChildPodMain {
 
@@ -38,7 +41,11 @@ public final class ChildPodMain {
       }
     }
     Receiver.script(spec[0], script);
-    new SpringApplicationBuilder(PodApp.class).run(args);
+    ConfigurableApplicationContext pod = new SpringApplicationBuilder(PodApp.class).run(args);
+    Long unpark = pod.getEnvironment().getProperty("it.child.unpark", Long.class);
+    if (unpark != null) {
+      pod.getBean(OutboxMaintenanceService.class).unpark(unpark); // by this pod's own release
+    }
     System.out.println("READY");
     System.out.flush();
     Thread.currentThread().join(); // until killed
