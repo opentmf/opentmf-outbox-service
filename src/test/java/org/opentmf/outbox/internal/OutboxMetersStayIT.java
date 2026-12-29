@@ -151,7 +151,7 @@ class OutboxMetersStayIT {
   }
 
   /** The application, its relay stopped over an empty table; then the fixed rows appear. */
-  private static ConfigurableApplicationContext started(String... more) throws Exception {
+  private static ConfigurableApplicationContext started(String... more) {
     List<String> properties =
         new ArrayList<>(
             List.of(
@@ -247,11 +247,13 @@ class OutboxMetersStayIT {
 
     assertThat(picture(statements)).isEqualTo(sorted(BY_LANE));
 
-    assertThat(statements).as("one refresh's statements").hasSize(4);
-    assertThat(statements).as("no reading by receiver")
+    assertThat(statements)
+        .as("one refresh's statements, none of them a reading by receiver")
+        .hasSize(4)
         .noneMatch(sql -> sql.contains("last_error"));
-    assertThat(lastMeters).noneMatch(name -> name.startsWith("opentmf.outbox.receiver."));
-    assertThat(lastMeters).noneMatch(name -> name.startsWith("opentmf.outbox.name."));
+    assertThat(lastMeters)
+        .noneMatch(name -> name.startsWith("opentmf.outbox.receiver."))
+        .noneMatch(name -> name.startsWith("opentmf.outbox.name."));
   }
 
   @Test
