@@ -4,8 +4,10 @@
 
 **For a service that adopts this version from 1.13.0: take the version, nothing else.** No
 changeset, no column, no index, no property that must be set; the ops OAS fragment is unchanged.
-A service that uses neither `opentmf.outbox.names` nor the new `opentmf.outbox.receivers` has the
-meters and the statements of 1.13.0. A service with names gets four more gauges by itself (below).
+Every service sees 14 new series a pod (failed attempts, wait, send slots, below); every meter of
+1.13.0 stays with its tags and values, and without the new `opentmf.outbox.receivers` the gauges are
+read by the statements of 1.13.0. A service with `opentmf.outbox.names` gets four more gauges by
+itself. A cancel or an unpark refuses in one case more ("Fixed").
 
 ### Added
 
@@ -32,6 +34,49 @@ meters and the statements of 1.13.0. A service with names gets four more gauges 
   and values; both come from one reading, so the lanes of a name are always its whole. No further
   property, and the index of the names serves it; the statement took 0.14-0.18 s instead of
   0.11-0.12 s over 500,000 open rows.
+
+- **A cancel that takes a row only while it is parked:**
+  `OutboxMaintenanceService.cancelParked(id, parkedOn)`. It closes the row only if it is parked and
+  has been since exactly the instant the caller read. A row that was given back since, or given back
+  and parked again, is refused with the new `OutboxRowNotParkedException`, an
+  `IllegalStateException` that carries the row's present `parkedOn`; relayed, cancelled and unknown
+  rows are refused as by `cancel(id)`, which stays as it is. Pass `parkedOn` as it was read, to the
+  microsecond: a value cut to milliseconds is refused. A Java call only, no ops route.
+
+- **Three meters every service has,** counted in the pod with no database read, 14 series a pod, no
+  destination in any label:
+  `opentmf.outbox.failed` by `lane` and `outcome` (`retry`, `parked`, `dropped`) counts the failed
+  attempts, so a receiver that refuses everything shows before its rows are parked;
+  `opentmf.outbox.wait` by `lane` times a row from the instant it was deliverable to the start of
+  its send, for rows relayed at their first attempt;
+  `opentmf.outbox.send-slots.busy` and `.max` show how many of the CONCURRENT lane's send slots are
+  taken, and of how many.
+
+### Fixed
+
+- **A cancel or an unpark went by an old picture of the row when its transaction had read the row
+  before** (since 1.1.0, whose lock on the row was to rule this out). A transaction that listed or
+  inspected a row and then cancelled it judged the values it had read first: a row relayed, or
+  claimed by a relay, between the two - one on hold whose hold had just ended, say - was cancelled
+  without a refusal, and the caller was told that nothing had left. Both calls now read the row
+  again under its lock - one more read by primary key - and refuse as documented. Calls without an
+  earlier read, the ops routes among them, were right and answer as before.
+
+- **`opentmf.outbox.priority.wait` counted a row that had been parked and unparked** (since 1.13.0,
+  only with the priority classes on), with all the time it was parked: an unparked row starts at
+  attempt zero again. It is left out now, as documented for every row that was sent before.
+
+- **A row whose booking hook throws the same exception object again was never booked** (since
+  1.9.0): a hook that rethrows the failure it is given, for example. A failure booking the hook
+  refuses is booked once more without the hook, so that the attempt counts and the row's budget ends
+  it; with one exception object for both refusals that last booking broke off, and the row was sent
+  again after every lease. It is booked now.
+
+### Dependencies
+
+- tmf630-toolkit 3.6.0 → 3.7.0 (an optional dependency, behind the ops endpoints' list filters).
+  The ops lists answer as before; the toolkit's new meters are for lists whose total it counts
+  itself, and theirs is counted by Spring Data.
 
 ## 1.13.0 - 2026-12-28
 

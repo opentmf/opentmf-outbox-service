@@ -3,11 +3,13 @@ package org.opentmf.outbox;
 import com.querydsl.core.BooleanBuilder;
 import com.querydsl.core.types.Predicate;
 import java.time.OffsetDateTime;
+import java.util.Objects;
 import lombok.extern.slf4j.Slf4j;
 import org.opentmf.outbox.internal.OutboxAppended;
 import org.opentmf.outbox.internal.OutboxClock;
 import org.opentmf.outbox.internal.OutboxEventRepository;
 import org.opentmf.outbox.internal.OutboxPruned;
+import org.opentmf.outbox.internal.OutboxRowRefresh;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
@@ -17,17 +19,20 @@ import org.springframework.transaction.annotation.Transactional;
  * The housekeeping + read surface behind the /ops endpoints (prune / unpark / cancel / list): a
  * scheduled job (e.g. a CronJob hitting the prune endpoint) triggers {@link #prune()};
  * {@link #unpark(long)} is the explicit break-glass; {@link #cancel(long)} withdraws an
- * unreleased effect; {@link #list} and {@link #inspect} are the no-direct-DB read half.
+ * unreleased effect, {@link #cancelParked} only while it is parked; {@link #list} and {@link
+ * #inspect} are the no-direct-DB read half.
  *
  * <p>The row-mutating actions read their row under a WAITING {@code for update} lock, so they
  * serialize against the relay's short claim and booking transactions: an action sees the row as
  * the relay LEFT it (and refuses a now-relayed row) - never a stale snapshot, never a silent
- * no-op. Since 1.3.0 no lock is held across a send; since 1.4.0 a cancel REFUSES a row that is
- * IN FLIGHT (a live lease) with {@link OutboxRowInFlightException} (409) - its publisher may be
- * delivering right now - and succeeds on an unclaimed row or one whose lease has lapsed. The
- * booking still honours a cancel that slipped in on a lapsed lease (a late sender): a failed
- * send retires cancelled, a successful one is booked SENT-BUT-CANCELLED (both stamps). An unpark
- * never meets a live lease: only a booking parks a row, and the booking clears the lease.
+ * no-op. Since 1.14.0 that holds in a transaction that has read the row before, too: the row is
+ * read again under its lock. Since 1.3.0 no lock is held across a send; since 1.4.0 a cancel
+ * REFUSES a row that is IN FLIGHT (a live lease) with {@link OutboxRowInFlightException} (409) -
+ * its publisher may be delivering right now - and succeeds on an unclaimed row or one whose lease
+ * has lapsed. The booking still honours a cancel that slipped in on a lapsed lease (a late
+ * sender): a failed send retires cancelled, a successful one is booked SENT-BUT-CANCELLED (both
+ * stamps). An unpark never meets a live lease: only a booking parks a row, and the booking clears
+ * the lease.
  */
 @Slf4j
 public class OutboxMaintenanceService {
@@ -44,6 +49,7 @@ public class OutboxMaintenanceService {
   private final OutboxProperties properties;
   private final ApplicationEventPublisher eventPublisher;
   private final OutboxClock clock;
+  private final OutboxRowRefresh rowRefresh;
 
   public OutboxMaintenanceService(
       OutboxEventRepository repository,
@@ -58,10 +64,25 @@ public class OutboxMaintenanceService {
       OutboxProperties properties,
       ApplicationEventPublisher eventPublisher,
       OutboxClock clock) {
+    this(repository, properties, eventPublisher, clock, OutboxRowRefresh.NONE);
+  }
+
+  /**
+   * As the auto-configuration makes it (1.14.0): an action on one row reads it again under its
+   * lock. The constructors without {@code rowRefresh} do not, so a service made by hand goes by
+   * what its transaction read first - fine over a mocked repository, not over a database.
+   */
+  public OutboxMaintenanceService(
+      OutboxEventRepository repository,
+      OutboxProperties properties,
+      ApplicationEventPublisher eventPublisher,
+      OutboxClock clock,
+      OutboxRowRefresh rowRefresh) {
     this.repository = repository;
     this.properties = properties;
     this.eventPublisher = eventPublisher;
     this.clock = clock;
+    this.rowRefresh = rowRefresh;
   }
 
   /**
@@ -166,13 +187,7 @@ public class OutboxMaintenanceService {
    */
   @Transactional
   public void cancel(long outboxId) {
-    OutboxEvent event = lock(outboxId);
-    if (event.getRelayedOn() != null) {
-      throw new IllegalStateException("Outbox row %d is already relayed".formatted(outboxId));
-    }
-    if (event.getCancelledOn() != null) {
-      throw new IllegalStateException("Outbox row %d is already cancelled".formatted(outboxId));
-    }
+    OutboxEvent event = lockUnreleased(outboxId);
     OffsetDateTime now = clock.now();
     if (event.getClaimedUntil() != null && event.getClaimedUntil().isAfter(now)) {
       // a LIVE lease: the publisher may be delivering right now - "cancelled" would be a lie
@@ -180,6 +195,35 @@ public class OutboxMaintenanceService {
     }
     event.setCancelledOn(now);
     log.info("Outbox row {} cancelled - it will never be relayed", outboxId);
+  }
+
+  /**
+   * Cancels one row ONLY WHILE IT IS PARKED, and parked since the instant the caller has seen
+   * (1.14.0): for an administrator who looked at a parked row and decides that it is not to be sent
+   * any more. {@link #cancel(long)} would also close a row somebody has given back since, which is
+   * due again. Closed, the row is what a cancel leaves: stamped {@code cancelled_on}, never
+   * relayed, kept for audit until the retention prunes it.
+   *
+   * <p>Pass {@code parkedOn} AS IT WAS READ, from {@link #list}, {@link #inspect} or the ops
+   * routes: the database keeps microseconds and the comparison is exact, whatever offset the value
+   * is written with. Through JSON carry the string, never a number: a JavaScript {@code Date},
+   * epoch milliseconds or a floating-point number cut it, and the row is then refused.
+   *
+   * @param parkedOn since when the row was parked as the caller saw it; required
+   * @throws IllegalArgumentException when no row has the given id
+   * @throws OutboxRowNotParkedException when the row is not parked any more, or was given back and
+   *     parked again
+   * @throws IllegalStateException when the row is already relayed or already cancelled
+   */
+  @Transactional
+  public void cancelParked(long outboxId, OffsetDateTime parkedOn) {
+    Objects.requireNonNull(parkedOn, "parkedOn: since when the row was parked as it was read");
+    OutboxEvent event = lockUnreleased(outboxId);
+    if (event.getParkedOn() == null || !event.getParkedOn().isEqual(parkedOn)) {
+      throw new OutboxRowNotParkedException(outboxId, event.getParkedOn());
+    }
+    event.setCancelledOn(clock.now());
+    log.info("Outbox row {} cancelled while parked - it will never be relayed", outboxId);
   }
 
   /**
@@ -269,11 +313,25 @@ public class OutboxMaintenanceService {
     return new OutboxUnparkResult(unparked, left);
   }
 
+  /** The row under its lock and as the database holds it, whatever was read of it before. */
   private OutboxEvent lock(long outboxId) {
     return repository
         .lockById(outboxId)
+        .map(rowRefresh::readAgain)
         .orElseThrow(
             () -> new IllegalArgumentException(NOT_FOUND.formatted(outboxId)));
+  }
+
+  /** {@link #lock}, for a cancel: refused when the row is relayed or cancelled already. */
+  private OutboxEvent lockUnreleased(long outboxId) {
+    OutboxEvent event = lock(outboxId);
+    if (event.getRelayedOn() != null) {
+      throw new IllegalStateException("Outbox row %d is already relayed".formatted(outboxId));
+    }
+    if (event.getCancelledOn() != null) {
+      throw new IllegalStateException("Outbox row %d is already cancelled".formatted(outboxId));
+    }
+    return event;
   }
 
   /**

@@ -1,13 +1,17 @@
 package org.opentmf.outboxinvariants;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
 
 import java.time.Duration;
+import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 import org.opentmf.outbox.OutboxMaintenanceService;
 import org.opentmf.outbox.OutboxRowInFlightException;
+import org.opentmf.outbox.OutboxRowNotParkedException;
 import org.opentmf.outbox.OutboxStateFilter;
 import org.opentmf.outboxinvariants.Receiver.Script;
 import org.opentmf.outboxinvariants.Receiver.Step;
@@ -106,6 +110,103 @@ class OpsIT {
                 .formatted(waitingInFlight, claimedWhenInspected));
       }
       f.assertNone();
+    }
+  }
+
+  /**
+   * The failed attempts by what became of the row, and the wait before the first send, over a real
+   * relay: six rows a lane fail once and are tried again, or are parked at once and given back.
+   * None of the twelve was relayed at its first attempt, so none counts in the wait - the given
+   * back ones begin at attempt zero again and are left out all the same.
+   */
+  @Test
+  void theFailedAttempts_andTheWait_countWhatHappened() {
+    try (Scenario s = Scenario.start("S-failed-and-wait", 1)) {
+      Duration soon = Duration.ofMillis(50);
+      for (String lane : List.of("ordered", "concurrent")) {
+        for (String then : List.of("retry", "park")) {
+          Script script = lane.equals("ordered") ? Script.ordered() : Script.concurrent();
+          Receiver.script(
+              "inv:fw-" + lane + "-" + then + "/",
+              script
+                  .steps(Step.fail(), Step.ok())
+                  .byDelivery()
+                  .budget(then.equals("park") ? 1 : 5, soon));
+          for (int i = 0; i < 3; i++) {
+            s.pod(0).append("inv:fw-" + lane + "-" + then + "/k" + i, lane + then + i);
+          }
+        }
+      }
+      await()
+          .atMost(Duration.ofSeconds(30))
+          .until(
+              () ->
+                  Scenario.count("relayed_on is not null") == 6
+                      && Scenario.count("parked_on is not null") == 6);
+      assertThat(waits(s, "ordered") + waits(s, "concurrent")).isZero();
+      OutboxMaintenanceService ops = s.pod(0).maintenance();
+      ops.list(null, OutboxStateFilter.PARKED, PageRequest.of(0, 10))
+          .forEach(row -> ops.unpark(row.id()));
+
+      Findings f = s.finish(Duration.ofSeconds(60), Expect.strict());
+
+      for (String lane : List.of("ordered", "concurrent")) {
+        assertThat(failed(s, lane, "retry")).as(lane + " tried again").isEqualTo(3d);
+        assertThat(failed(s, lane, "parked")).as(lane + " parked").isEqualTo(3d);
+        assertThat(failed(s, lane, "dropped")).as(lane + " dropped").isZero();
+        // the end of a scenario sends one probe row in each lane: the only first attempt
+        assertThat(waits(s, lane)).as(lane + " relayed at the first attempt").isEqualTo(1);
+      }
+      assertThat(s.pod(0).registry().get("opentmf.outbox.send-slots.max").gauge().value())
+          .isEqualTo(8d);
+      f.assertNone();
+    }
+  }
+
+  private static double failed(Scenario s, String lane, String outcome) {
+    return s.pod(0)
+        .registry()
+        .get("opentmf.outbox.failed")
+        .tags("lane", lane, "outcome", outcome)
+        .counter()
+        .count();
+  }
+
+  private static long waits(Scenario s, String lane) {
+    return s.pod(0).registry().get("opentmf.outbox.wait").tag("lane", lane).timer().count();
+  }
+
+  /**
+   * In a rolling upgrade an administrator reaches a pod of the previous release, and that pod gives
+   * the row back; the cancel only while parked, asked of a pod of this build with what was read
+   * before, then closes nothing. The row is on hold, so that no relay sends it meanwhile.
+   */
+  @Test
+  void aRowGivenBackByAPodOfThePreviousRelease_isNotCancelledAsParked() {
+    try (Scenario s = Scenario.start("S-cancel-parked-beside-previous", 1)) {
+      long id =
+          Long.parseLong(
+              Scenario.sql1(
+                  """
+                  insert into outbox (aggregate_type, aggregate_id, event_type, destination,
+                    payload, created_on, attempts, next_attempt_on, lane, release_at, parked_on)
+                  values ('it', 'a', 'it.parked.v1', 'inv:cancel-parked/a', '{}', now(), 10, now(),
+                    'CONCURRENT', now() + interval '1 hour', now()) returning id\
+                  """));
+      OutboxMaintenanceService ops = s.pod(0).maintenance();
+      OffsetDateTime seen = ops.inspect(id).parkedOn();
+      assertThat(seen).isNotNull();
+
+      s.startPreviousReleasePod(
+          "pod-previous", "inv:cancel-parked/", "it.child.unpark=" + id);
+
+      assertThat(ops.inspect(id).parkedOn()).as("given back by the previous release").isNull();
+      assertThatThrownBy(() -> ops.cancelParked(id, seen))
+          .isInstanceOf(OutboxRowNotParkedException.class);
+      assertThat(ops.inspect(id).cancelledOn()).isNull();
+
+      ops.cancel(id); // as ever: a row that waits
+      s.finish(Duration.ofSeconds(60), Expect.strict()).assertNone();
     }
   }
 

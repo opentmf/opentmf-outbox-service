@@ -64,6 +64,12 @@ import org.springframework.context.event.EventListener;
  *   <li>{@code opentmf.outbox.dropped} - counter by {@code destination}: rows given up by a
  *       publisher's DROP policy (never delivered, forensics kept)
  *   <li>{@code opentmf.outbox.attempts} - summary, delivery attempts a relayed row took
+ *   <li>{@code opentmf.outbox.failed} - counter by {@code lane} and {@code outcome} ({@code retry},
+ *       {@code parked}, {@code dropped}): failed attempts, by what became of the row (1.14.0)
+ *   <li>{@code opentmf.outbox.wait} - timer by {@code lane}: from the instant a row became
+ *       deliverable to the start of the send that relayed it at its first attempt (1.14.0)
+ *   <li>{@code opentmf.outbox.send-slots.busy} / {@code .max} - gauges: the CONCURRENT lane's send
+ *       slots taken in this pod, and how many it has - read in this pod, no database (1.14.0)
  *   <li>{@code opentmf.outbox.pruned} - counter by {@code state} ({@code relayed} / {@code
  *       cancelled}: the kind of row the retention prune deleted, not an outcome of the prune),
  *       incremented by every batch that committed (1.12.0) - so the rows a call deleted are
@@ -95,10 +101,22 @@ class OutboxMetrics implements SmartLifecycle {
   static final String DROPPED = "opentmf.outbox.dropped";
   static final String ATTEMPTS = "opentmf.outbox.attempts";
   static final String PRUNED = "opentmf.outbox.pruned";
+  static final String FAILED = "opentmf.outbox.failed";
+  static final String WAIT = "opentmf.outbox.wait";
+  static final String SEND_SLOTS_BUSY = "opentmf.outbox.send-slots.busy";
+  static final String SEND_SLOTS_MAX = "opentmf.outbox.send-slots.max";
   static final String TAG_DESTINATION = "destination";
   static final String TAG_LANE = "lane";
   static final String TAG_TRANSPORT = "transport";
   static final String TAG_STATE = "state";
+  static final String TAG_OUTCOME = "outcome";
+
+  /** What became of a row whose attempt failed: the {@code outcome} of {@link #FAILED}. */
+  enum FailedOutcome {
+    RETRY,
+    PARKED,
+    DROPPED
+  }
 
   /** The meters by priority class (1.13.0): there only with the classes switched on. */
   static final String PRIORITY_PENDING = "opentmf.outbox.priority.pending";
@@ -202,6 +220,10 @@ class OutboxMetrics implements SmartLifecycle {
           .baseUnit(SECONDS)
           .description("How long the lane's oldest released pending row has been deliverable")
           .register(registry);
+      for (FailedOutcome outcome : FailedOutcome.values()) {
+        failed(lane, outcome); // every series from the start, as those of the prune
+      }
+      waitIn(lane);
     }
     Gauge.builder(METRICS_AGE, this, OutboxMetrics::metricsAgeSeconds)
         .baseUnit(SECONDS)
@@ -294,6 +316,33 @@ class OutboxMetrics implements SmartLifecycle {
   void watchRelay(SmartLifecycle relay) {
     Gauge.builder(RELAY_RUNNING, relay, r -> r.isRunning() ? 1d : 0d)
         .description("1 while this pod's outbox relay runs - alert when 0 in a running service")
+        .register(registry);
+  }
+
+  /** Registers the CONCURRENT lane's send slots: how many are taken, and how many it has. */
+  void watchSendSlots(OutboxConcurrentLane lane) {
+    Gauge.builder(SEND_SLOTS_BUSY, lane, OutboxConcurrentLane::busy)
+        .description("Send slots of this pod's CONCURRENT lane that are taken")
+        .register(registry);
+    Gauge.builder(SEND_SLOTS_MAX, lane, OutboxConcurrentLane::maxInFlight)
+        .description("Send slots of this pod's CONCURRENT lane (concurrent.max-in-flight)")
+        .register(registry);
+  }
+
+  private Counter failed(Lane lane, FailedOutcome outcome) {
+    return Counter.builder(FAILED)
+        .tag(TAG_LANE, laneTag(lane))
+        .tag(TAG_OUTCOME, outcome.name().toLowerCase(Locale.ROOT))
+        .description("Failed attempts this pod booked, by what became of the row")
+        .register(registry);
+  }
+
+  private Timer waitIn(Lane lane) {
+    return Timer.builder(WAIT)
+        .tag(TAG_LANE, laneTag(lane))
+        .description(
+            "From the instant a row became deliverable to the start of the send that relayed it,"
+                + " for rows relayed at their first attempt")
         .register(registry);
   }
 
@@ -513,6 +562,28 @@ class OutboxMetrics implements SmartLifecycle {
   public void recordRelayed(String destination, int attempts) {
     registry.counter(RELAYED, TAG_DESTINATION, destination).increment();
     registry.summary(ATTEMPTS).record(attempts);
+  }
+
+  /** Books one failed attempt of a row of {@code lane} - none stamped is ORDERED (1.14.0). */
+  void recordFailed(Lane lane, FailedOutcome outcome) {
+    failed(ofRow(lane), outcome).increment();
+  }
+
+  /**
+   * Books how long a row relayed at its first attempt had been deliverable when its send started
+   * (1.14.0).
+   *
+   * @param waited null for a row that was sent before: nothing is booked
+   */
+  void recordWait(Lane lane, Duration waited) {
+    if (waited != null) {
+      waitIn(ofRow(lane)).record(waited.isNegative() ? Duration.ZERO : waited);
+    }
+  }
+
+  /** The lane a row belongs to: a row stamped with none (before 1.3.0) is the ORDERED lane's. */
+  private static Lane ofRow(Lane stamped) {
+    return stamped == null ? Lane.ORDERED : stamped;
   }
 
   /**

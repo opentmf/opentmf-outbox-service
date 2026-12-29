@@ -4,6 +4,7 @@ import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.observation.ObservationRegistry;
 import io.micrometer.tracing.Tracer;
 import io.micrometer.tracing.propagation.Propagator;
+import jakarta.persistence.EntityManager;
 import java.time.Clock;
 import java.util.ArrayList;
 import java.util.List;
@@ -328,6 +329,7 @@ public class OutboxAutoConfiguration {
       OutboxMetrics metrics) {
     OutboxRelay relay = new OutboxRelay(worker, properties, lane, orderedLane, heartbeat, clock);
     metrics.watchRelay(relay); // opentmf.outbox.relay.running
+    metrics.watchSendSlots(lane); // opentmf.outbox.send-slots.busy and .max
     return relay;
   }
 
@@ -341,8 +343,14 @@ public class OutboxAutoConfiguration {
       OutboxEventRepository repository,
       OutboxProperties properties,
       ApplicationEventPublisher eventPublisher,
-      OutboxClock clock) {
-    return new OutboxMaintenanceService(repository, properties, eventPublisher, clock);
+      OutboxClock clock,
+      ObjectProvider<EntityManager> entityManagers) {
+    return new OutboxMaintenanceService(
+        repository,
+        properties,
+        eventPublisher,
+        clock,
+        OutboxRowRefresh.through(entityManagers::stream));
   }
 
   /**

@@ -7,6 +7,7 @@ import org.opentmf.outbox.OutboxEvent;
 import org.opentmf.outbox.OutboxHeaders;
 import org.opentmf.outbox.OutboxPublisher;
 import org.opentmf.outbox.TerminalOutboxException;
+import org.springframework.http.HttpStatusCode;
 import org.springframework.http.MediaType;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientResponseException;
@@ -127,7 +128,7 @@ class HttpOutboxPublisher implements OutboxPublisher {
         .body(event.getPayload())
         .retrieve()
         .onStatus(
-            status -> status.is3xxRedirection(),
+            HttpStatusCode::is3xxRedirection,
             (request, response) -> {
               throw new RestClientResponseException(
                   "%s from %s - only a 2xx relays; a redirect is not followed (Location: %s)"

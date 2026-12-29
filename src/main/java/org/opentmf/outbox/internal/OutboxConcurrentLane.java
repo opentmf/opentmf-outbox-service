@@ -161,6 +161,19 @@ class OutboxConcurrentLane {
     return queued.get();
   }
 
+  /**
+   * Slots with a send right now. Fewer than the permits taken: a worker started beside another may
+   * find the queue empty and end, and it never had a send.
+   */
+  int busy() {
+    return sendStarted.size();
+  }
+
+  /** How many slots there are. */
+  int maxInFlight() {
+    return maxInFlight;
+  }
+
   /** Free slots right now. */
   int available() {
     return permits.availablePermits();
