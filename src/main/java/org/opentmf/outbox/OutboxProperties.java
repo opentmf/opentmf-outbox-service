@@ -18,6 +18,7 @@ import java.util.Set;
 import java.util.regex.Pattern;
 import lombok.Getter;
 import lombok.Setter;
+import org.opentmf.outbox.internal.OutboxReceiverAddress;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.validation.annotation.Validated;
 
@@ -159,6 +160,24 @@ public class OutboxProperties {
    */
   @NotNull private Map<String, List<String>> names = new LinkedHashMap<>();
 
+  /** The length of the column {@code destination}. */
+  private static final int MAX_DESTINATION_LENGTH = 200;
+
+  /** The most names {@code opentmf.outbox.receivers} may hold: each is three meter series. */
+  public static final int MAX_RECEIVERS = 20;
+
+  /** The most destinations {@code opentmf.outbox.receivers} may hold, over all its names. */
+  public static final int MAX_DESTINATIONS = 100;
+
+  /**
+   * The receivers the parked rows are counted by (1.14.0): each name with the destinations that
+   * count under it - a topic or any other destination compared exactly, or an http(s) address with
+   * nothing behind its host and port, which stands for every address there; every other row counts
+   * under {@value #OTHER_NAME}. Measuring only. Empty (the default) = no meter and no query by
+   * receiver.
+   */
+  @NotNull private Map<String, List<String>> receivers = new LinkedHashMap<>();
+
   /**
    * The longest a CONCURRENT send of the library's default lease runs before it is presumed hung:
    * the larger of {@code lease} and {@code send-timeout} - the send heartbeat renews no further.
@@ -225,11 +244,19 @@ public class OutboxProperties {
     return null;
   }
 
+  /** Null for a name that can be a meter's tag value, else what is wrong with it. */
+  private static String unusable(String name) {
+    return NAME.matcher(name).matches() && !OTHER_NAME.equals(name)
+        ? null
+        : ("name '%s' is not usable: a lower-case letter, then lower-case letters, digits and"
+                + " '-', 40 characters at most, and not '%s'")
+            .formatted(name, OTHER_NAME);
+  }
+
   private static String nameProblem(String name, List<String> kinds, Set<String> listed) {
-    if (!NAME.matcher(name).matches() || OTHER_NAME.equals(name)) {
-      return ("name '%s' is not usable: a lower-case letter, then lower-case letters, digits and"
-              + " '-', 40 characters at most, and not '%s'")
-          .formatted(name, OTHER_NAME);
+    String unusable = unusable(name);
+    if (unusable != null) {
+      return unusable;
     }
     if (kinds == null || kinds.isEmpty()) {
       return "name '%s' lists no kind".formatted(name);
@@ -244,6 +271,61 @@ public class OutboxProperties {
       }
       if (!listed.add(kind)) {
         return "kind '%s' is listed twice: a row counts under one name".formatted(kind);
+      }
+    }
+    return null;
+  }
+
+  /**
+   * The receivers are a small fixed list too: null when it holds the rules, else the first problem
+   * found, which the boot failure shows as the rejected value.
+   */
+  @Null(
+      message =
+          "opentmf.outbox.receivers must be a short list of names, each with its own destinations")
+  public String getReceiversProblem() {
+    if (receivers == null) {
+      return null; // left to its own constraint
+    }
+    if (receivers.size() > MAX_RECEIVERS) {
+      return "%d names, %d at most".formatted(receivers.size(), MAX_RECEIVERS);
+    }
+    int destinations = 0;
+    Set<String> listed = new HashSet<>();
+    for (Map.Entry<String, List<String>> entry : receivers.entrySet()) {
+      String problem = receiverProblem(entry.getKey(), entry.getValue(), listed);
+      if (problem != null) {
+        return problem;
+      }
+      destinations += entry.getValue().size();
+    }
+    return destinations > MAX_DESTINATIONS
+        ? "%d destinations, %d at most".formatted(destinations, MAX_DESTINATIONS)
+        : null;
+  }
+
+  private static String receiverProblem(
+      String name, List<String> destinations, Set<String> listed) {
+    String unusable = unusable(name);
+    if (unusable != null) {
+      return unusable;
+    }
+    if (destinations == null || destinations.isEmpty()) {
+      return "name '%s' lists no destination".formatted(name);
+    }
+    for (String destination : destinations) {
+      if (destination == null || destination.isBlank()) {
+        return "name '%s' lists a blank destination".formatted(name);
+      }
+      if (destination.length() > MAX_DESTINATION_LENGTH) {
+        return "name '%s' lists a destination longer than %d characters, which no row can have"
+            .formatted(name, MAX_DESTINATION_LENGTH);
+      }
+      for (String form : OutboxReceiverAddress.forms(destination)) {
+        if (!listed.add(form)) {
+          // as it is compared: an address without the user info it may have been written with
+          return "destination '%s' is listed twice: a row counts under one name".formatted(form);
+        }
       }
     }
     return null;

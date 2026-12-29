@@ -311,6 +311,9 @@ public interface OutboxEventRepository
 
     String getPriority();
 
+    /** {@code CONCURRENT}, or {@code ORDERED} for every other row; null in a count by class. */
+    String getLane();
+
     long getDue();
 
     long getHeld();
@@ -320,7 +323,7 @@ public interface OutboxEventRepository
     Instant getSince();
   }
 
-  /** The open rows of both lanes by kind ({@link OutboxNameGaugeSql}, 1.13.0). */
+  /** The open rows by kind and lane ({@link OutboxNameGaugeSql}, 1.13.0; the lane 1.14.0). */
   @QueryHints(@QueryHint(name = GAUGE_TIMEOUT_HINT, value = GAUGE_TIMEOUT_MILLIS))
   @Query(value = OutboxNameGaugeSql.BY_KIND, nativeQuery = true)
   List<KindCounts> countOpenByKind(
@@ -331,6 +334,20 @@ public interface OutboxEventRepository
   @Query(value = OutboxNameGaugeSql.BY_KIND_AND_CLASS, nativeQuery = true)
   List<KindCounts> countOpenByKindAndClass(
       @Param("kinds") List<String> kinds, @Param("now") OffsetDateTime now);
+
+  /** The parked rows of one configured address, or of no listed one ({@code address} null). */
+  interface ReceiverCounts {
+    String getAddress();
+
+    String getCause();
+
+    long getParked();
+  }
+
+  /** The parked rows by configured address and cause ({@link OutboxReceiverGaugeSql}, 1.14.0). */
+  @QueryHints(@QueryHint(name = GAUGE_TIMEOUT_HINT, value = GAUGE_TIMEOUT_MILLIS))
+  @Query(value = OutboxReceiverGaugeSql.PARKED, nativeQuery = true)
+  List<ReceiverCounts> countParkedByReceiver(@Param("addresses") List<String> addresses);
 
   /** The oldest open instant of each lane; {@code null} = no open row in that lane. */
   interface LaneSince {

@@ -1,5 +1,38 @@
 # Changelog
 
+## 1.14.0 - 2026-12-29
+
+**For a service that adopts this version from 1.13.0: take the version, nothing else.** No
+changeset, no column, no index, no property that must be set; the ops OAS fragment is unchanged.
+A service that uses neither `opentmf.outbox.names` nor the new `opentmf.outbox.receivers` has the
+meters and the statements of 1.13.0. A service with names gets four more gauges by itself (below).
+
+### Added
+
+- **The parked rows by receiver and cause** - off unless `opentmf.outbox.receivers` is set. A
+  service names its receivers and lists each one's destinations: a topic or any other destination,
+  compared exactly, or an http(s) address with nothing behind its host and port, which stands for
+  every address there. The new gauge `opentmf.outbox.receiver.parked` counts the parked rows of both
+  lanes by `receiver` - a name of the list, or `other` - and `cause`: `refused` (a
+  `TerminalOutboxException`: a repeat cannot change the answer), `gaveUp` (any other failure: every
+  attempt was used) or `unknown` (the stored text does not begin with a failure's type name). A name
+  comes from the configuration only, so an address, a path or an id never becomes a label: 20 names
+  and 100 destinations at most, checked at the start. Nothing is added to the table: the cause is
+  read from `last_error`, so rows parked before the upgrade count too. It is read after the other
+  gauges, on their schedule, and fails alone.
+  **Limits, all in README "Parked rows by receiver":** a subclass of `TerminalOutboxException`
+  whose name does not end so reads `gaveUp`; a 4xx through the library's own HTTP publisher reads
+  `gaveUp` as well, because that publisher retries it.
+  Measured: 100,000 parked rows in 0.12 s, 500,000 in 0.42 s, and in up to 3.5 s when each has an
+  address of its own; not measured on a table that is not in memory.
+
+- **The waiting rows by name and lane.** With `opentmf.outbox.names` set, four more gauges by
+  `name` and `lane` (`ordered`, `concurrent`): `opentmf.outbox.name.lane.due`, `.held`, `.parked`
+  and `.relay-lag`, eight series for each name and each pod. The four by name keep their names, tags
+  and values; both come from one reading, so the lanes of a name are always its whole. No further
+  property, and the index of the names serves it; the statement took 0.14-0.18 s instead of
+  0.11-0.12 s over 500,000 open rows.
+
 ## 1.13.0 - 2026-12-28
 
 **For a service that adopts this version: paste the ops OAS fragment again.** It has one new

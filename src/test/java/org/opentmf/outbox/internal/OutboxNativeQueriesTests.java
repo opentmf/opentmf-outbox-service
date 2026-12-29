@@ -39,8 +39,8 @@ class OutboxNativeQueriesTests {
     Map<String, String> natives = nativeQueries();
     assertThat(natives)
         .as("the repository's native queries - a new one is counted here")
-        .hasSize(31)
-        .containsKeys("claimByPriority", "claimConcurrent", "findIndexes", "countOpenByKind");
+        .hasSize(32)
+        .containsKeys("claimByPriority", "claimConcurrent", "findIndexes", "countParkedByReceiver");
 
     Locale before = Locale.getDefault();
     Locale.setDefault(Locale.forLanguageTag(locale));

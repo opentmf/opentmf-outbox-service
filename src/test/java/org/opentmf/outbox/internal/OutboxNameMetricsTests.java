@@ -21,6 +21,7 @@ import java.util.Map;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.opentmf.outbox.OutboxPriority;
+import org.opentmf.outbox.OutboxPublisher.Lane;
 import org.opentmf.outbox.internal.OutboxEventRepository.LaneCounts;
 import org.opentmf.outbox.internal.OutboxEventRepository.LaneSince;
 import org.opentmf.outbox.internal.OutboxNameMetrics.KindRows;
@@ -116,9 +117,9 @@ class OutboxNameMetricsTests {
     when(reading.byKind(any(OffsetDateTime.class)))
         .thenReturn(
             List.of(
-                new KindRows("productOrder", null, 4, 1, 2, now.minusSeconds(30)),
-                new KindRows("serviceOrder", null, 5, 10, 20, now.minusSeconds(90)),
-                new KindRows(null, null, 7, 0, 1, now.minusSeconds(10))));
+                new KindRows("productOrder", Lane.ORDERED, null, 4, 1, 2, now.minusSeconds(30)),
+                new KindRows("serviceOrder", Lane.ORDERED, null, 5, 10, 20, now.minusSeconds(90)),
+                new KindRows(null, Lane.ORDERED, null, 7, 0, 1, now.minusSeconds(10))));
     named(false);
 
     metrics.refresh();
@@ -137,10 +138,55 @@ class OutboxNameMetricsTests {
     verify(reading, never()).byKindAndClass(any()); // the classes are off
   }
 
+  /** The lanes of a name and the name itself come from one reading: they can never disagree. */
+  @Test
+  void aRefresh_givesEachLaneOfAName_andTheNameTheirSum() {
+    Instant now = clock.instant();
+    when(reading.byKind(any(OffsetDateTime.class)))
+        .thenReturn(
+            List.of(
+                new KindRows("productOrder", Lane.ORDERED, null, 4, 1, 2, now.minusSeconds(30)),
+                new KindRows("serviceOrder", Lane.ORDERED, null, 1, 0, 0, now.minusSeconds(20)),
+                new KindRows("productOrder", Lane.CONCURRENT, null, 5, 10, 20, null),
+                new KindRows(null, Lane.CONCURRENT, null, 7, 0, 1, now.minusSeconds(90))));
+    named(false);
+    assertThat(registry.find(OutboxNameMetrics.LANE_DUE).gauges())
+        .hasSize(6) // three names, two lanes
+        .allSatisfy(gauge -> assertThat(gauge.value()).isNaN());
+
+    metrics.refresh();
+
+    assertThat(ofLane(OutboxNameMetrics.LANE_DUE, "orders", "ordered")).isEqualTo(5);
+    assertThat(ofLane(OutboxNameMetrics.LANE_HELD, "orders", "ordered")).isEqualTo(1);
+    assertThat(ofLane(OutboxNameMetrics.LANE_PARKED, "orders", "ordered")).isEqualTo(2);
+    assertThat(ofLane(OutboxNameMetrics.LANE_RELAY_LAG, "orders", "ordered"))
+        .isCloseTo(30, within(5d));
+    assertThat(ofLane(OutboxNameMetrics.LANE_DUE, "orders", "concurrent")).isEqualTo(5);
+    assertThat(ofLane(OutboxNameMetrics.LANE_HELD, "orders", "concurrent")).isEqualTo(10);
+    assertThat(ofLane(OutboxNameMetrics.LANE_PARKED, "orders", "concurrent")).isEqualTo(20);
+    assertThat(ofLane(OutboxNameMetrics.LANE_RELAY_LAG, "orders", "concurrent")).isZero();
+    assertThat(ofLane(OutboxNameMetrics.LANE_DUE, "other", "ordered")).isZero();
+    assertThat(ofLane(OutboxNameMetrics.LANE_RELAY_LAG, "other", "concurrent"))
+        .isCloseTo(90, within(5d));
+    assertThat(gauge(OutboxNameMetrics.DUE, "orders")).isEqualTo(10);
+    assertThat(gauge(OutboxNameMetrics.HELD, "orders")).isEqualTo(11);
+    assertThat(gauge(OutboxNameMetrics.PARKED, "orders")).isEqualTo(22);
+    assertThat(gauge(OutboxNameMetrics.RELAY_LAG, "orders")).isCloseTo(30, within(5d));
+    verify(reading).byKind(any(OffsetDateTime.class)); // one reading for both
+  }
+
+  private double ofLane(String meter, String name, String lane) {
+    return registry
+        .get(meter)
+        .tags(OutboxNameMetrics.TAG_NAME, name, OutboxMetrics.TAG_LANE, lane)
+        .gauge()
+        .value();
+  }
+
   @Test
   void aNameWithHeldRowsOnly_hasNoneDue_andDoesNotLag() {
     when(reading.byKind(any(OffsetDateTime.class)))
-        .thenReturn(List.of(new KindRows("document", null, 0, 6, 0, null)));
+        .thenReturn(List.of(new KindRows("document", Lane.ORDERED, null, 0, 6, 0, null)));
     named(false);
 
     metrics.refresh();
@@ -154,7 +200,8 @@ class OutboxNameMetricsTests {
   @Test
   void unknown_clearsWhatTheLastReadingFound() {
     when(reading.byKind(any(OffsetDateTime.class)))
-        .thenReturn(List.of(new KindRows("document", null, 4, 6, 1, clock.instant())));
+        .thenReturn(
+            List.of(new KindRows("document", Lane.ORDERED, null, 4, 6, 1, clock.instant())));
     OutboxNameMetrics names = named(false);
     names.refresh();
     assertThat(gauge(OutboxNameMetrics.DUE, "print")).isEqualTo(4);
@@ -169,14 +216,16 @@ class OutboxNameMetricsTests {
   void theLag_isNeverNegative_andGrowsBetweenRefreshes() {
     Instant since = clock.instant().plusSeconds(60);
     when(reading.byKind(any(OffsetDateTime.class)))
-        .thenReturn(List.of(new KindRows("document", null, 1, 0, 0, since)));
+        .thenReturn(List.of(new KindRows("document", Lane.ORDERED, null, 1, 0, 0, since)));
     named(false);
     metrics.refresh();
     assertThat(gauge(OutboxNameMetrics.RELAY_LAG, "print")).isZero();
 
     when(reading.byKind(any(OffsetDateTime.class)))
         .thenReturn(
-            List.of(new KindRows("document", null, 1, 0, 0, clock.instant().minusSeconds(5))));
+            List.of(
+                new KindRows(
+                    "document", Lane.ORDERED, null, 1, 0, 0, clock.instant().minusSeconds(5))));
     metrics.refresh();
     Gauge lag =
         registry
@@ -199,10 +248,11 @@ class OutboxNameMetricsTests {
         .thenReturn(
             List.of(
                 new KindRows(
-                    "productOrder", OutboxPriority.HIGH, 1, 2, 3, now.minusSeconds(20)),
-                new KindRows("serviceOrder", OutboxPriority.HIGH, 10, 20, 30, null),
-                new KindRows("productOrder", OutboxPriority.LOW, 5, 0, 0, now.minusSeconds(40)),
-                new KindRows(null, OutboxPriority.NORMAL, 8, 0, 0, now.minusSeconds(60))));
+                    "productOrder", null, OutboxPriority.HIGH, 1, 2, 3, now.minusSeconds(20)),
+                new KindRows("serviceOrder", null, OutboxPriority.HIGH, 10, 20, 30, null),
+                new KindRows(
+                    "productOrder", null, OutboxPriority.LOW, 5, 0, 0, now.minusSeconds(40)),
+                new KindRows(null, null, OutboxPriority.NORMAL, 8, 0, 0, now.minusSeconds(60))));
     named(true);
     assertThat(registry.find(OutboxNameMetrics.PRIORITY_DUE).gauges()).hasSize(9);
     assertThat(gauge(OutboxNameMetrics.PRIORITY_DUE, "print", "low")).isNaN();
@@ -225,9 +275,9 @@ class OutboxNameMetricsTests {
   @Test
   void aFailedReadingByName_readsNaN_andLeavesTodaysGaugesAsTheyAre() {
     when(reading.byKind(any(OffsetDateTime.class)))
-        .thenReturn(List.of(new KindRows("document", null, 1, 0, 0, null)))
+        .thenReturn(List.of(new KindRows("document", Lane.ORDERED, null, 1, 0, 0, null)))
         .thenThrow(new IllegalStateException("canceling statement due to user request"))
-        .thenReturn(List.of(new KindRows("document", null, 2, 0, 0, null)));
+        .thenReturn(List.of(new KindRows("document", Lane.ORDERED, null, 2, 0, 0, null)));
     named(false);
     metrics.refresh();
     assertThat(gauge(OutboxNameMetrics.DUE, "print")).isEqualTo(1);
@@ -247,7 +297,7 @@ class OutboxNameMetricsTests {
   void aFailedRefreshOfTodaysGauges_doesNotStopTheReadingByName() {
     when(repository.countParked()).thenThrow(new IllegalStateException("no answer"));
     when(reading.byKind(any(OffsetDateTime.class)))
-        .thenReturn(List.of(new KindRows("document", null, 1, 0, 0, null)));
+        .thenReturn(List.of(new KindRows("document", Lane.ORDERED, null, 1, 0, 0, null)));
     named(false);
 
     metrics.refresh();

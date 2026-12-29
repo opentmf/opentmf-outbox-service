@@ -135,6 +135,16 @@ class OutboxNamesIT {
         .value();
   }
 
+  private static double ofLane(
+      ConfigurableApplicationContext context, String figure, String name, String lane) {
+    return context
+        .getBean(MeterRegistry.class)
+        .get("opentmf.outbox.name.lane." + figure)
+        .tags(OutboxNameMetrics.TAG_NAME, name, OutboxMetrics.TAG_LANE, lane)
+        .gauge()
+        .value();
+  }
+
   private static double pending(ConfigurableApplicationContext context, String lane) {
     return context
         .getBean(MeterRegistry.class)
@@ -210,6 +220,40 @@ class OutboxNamesIT {
       assertThat(pending(context, "ordered") + pending(context, "concurrent")).isEqualTo(13);
       assertThat(context.getBean(MeterRegistry.class).find(OutboxNameMetrics.PRIORITY_DUE).gauges())
           .isEmpty();
+    }
+  }
+
+  /** The same rows, one lane at a time: a row stamped before 1.3.0 is ORDERED, as for the claim. */
+  @Test
+  void eachOpenRow_countsOnItsOwnLane_andTheLanesAreTheWhole() throws Exception {
+    liquibase(LIBRARY);
+    liquibase(NAMES);
+
+    try (ConfigurableApplicationContext context = start(false, TWO_NAMES)) {
+      stopRelayAndRefresher(context);
+      execute(url, ROWS);
+      execute(
+          url,
+          "update outbox set created_on = created_on - interval '900 seconds'"
+              + " where aggregate_type = 'serviceOrder' and lane = 'ORDERED'");
+      context.getBean(OutboxMetrics.class).refresh();
+
+      assertThat(ofLane(context, "due", "orders", "ordered")).isEqualTo(4);
+      assertThat(ofLane(context, "due", "orders", "concurrent")).isEqualTo(2);
+      assertThat(ofLane(context, "held", "orders", "ordered")).isEqualTo(1);
+      assertThat(ofLane(context, "held", "orders", "concurrent")).isEqualTo(1);
+      assertThat(ofLane(context, "parked", "orders", "ordered")).isEqualTo(2);
+      assertThat(ofLane(context, "parked", "orders", "concurrent")).isZero();
+      assertThat(ofLane(context, "relay-lag", "orders", "ordered")).isCloseTo(1000, within(30d));
+      assertThat(ofLane(context, "relay-lag", "orders", "concurrent")).isCloseTo(100, within(30d));
+      assertThat(ofLane(context, "due", "other", "ordered")).isEqualTo(2);
+      assertThat(ofLane(context, "held", "other", "concurrent")).isEqualTo(1);
+      assertThat(ofLane(context, "due", "print", "ordered")).isZero();
+      assertThat(ofLane(context, "relay-lag", "print", "concurrent")).isZero();
+      // the figure of both lanes is their sum, its lag the older one's
+      assertThat(gauge(context, OutboxNameMetrics.DUE, "orders")).isEqualTo(6);
+      assertThat(gauge(context, OutboxNameMetrics.RELAY_LAG, "orders"))
+          .isCloseTo(1000, within(30d));
     }
   }
 

@@ -11,6 +11,7 @@ import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
 import org.opentmf.outbox.OutboxPriority;
+import org.opentmf.outbox.OutboxPublisher.Lane;
 import org.opentmf.outbox.internal.OutboxEventRepository.KindCounts;
 import org.opentmf.outbox.internal.OutboxNameMetrics.KindRows;
 
@@ -31,9 +32,10 @@ class OutboxNameReadingTests {
     return names;
   }
 
-  private static KindCounts counted(String kind, String priority) {
+  private static KindCounts counted(String kind, String lane, String priority) {
     KindCounts row = mock(KindCounts.class);
     when(row.getKind()).thenReturn(kind);
+    when(row.getLane()).thenReturn(lane);
     when(row.getPriority()).thenReturn(priority);
     when(row.getDue()).thenReturn(1L);
     when(row.getHeld()).thenReturn(2L);
@@ -43,24 +45,26 @@ class OutboxNameReadingTests {
   }
 
   @Test
-  void theKindsOfEveryName_areAskedForOnce_andEachRowIsKept() {
-    List<KindCounts> answer = List.of(counted("document", null), counted(null, null));
+  void theKindsOfEveryName_areAskedForOnce_andEachRowKeepsItsLane() {
+    List<KindCounts> answer =
+        List.of(counted("document", "ORDERED", null), counted(null, "CONCURRENT", null));
     when(repository.countOpenByKind(KINDS, NOW)).thenReturn(answer);
 
     assertThat(reading.byKind(NOW))
         .containsExactly(
-            new KindRows("document", null, 1, 2, 3, SINCE),
-            new KindRows(null, null, 1, 2, 3, SINCE));
+            new KindRows("document", Lane.ORDERED, null, 1, 2, 3, SINCE),
+            new KindRows(null, Lane.CONCURRENT, null, 1, 2, 3, SINCE));
   }
 
   @Test
   void aRowByClass_carriesItsClass() {
-    List<KindCounts> answer = List.of(counted("document", "LOW"), counted(null, "NORMAL"));
+    List<KindCounts> answer =
+        List.of(counted("document", null, "LOW"), counted(null, null, "NORMAL"));
     when(repository.countOpenByKindAndClass(KINDS, NOW)).thenReturn(answer);
 
     assertThat(reading.byKindAndClass(NOW))
         .containsExactly(
-            new KindRows("document", OutboxPriority.LOW, 1, 2, 3, SINCE),
-            new KindRows(null, OutboxPriority.NORMAL, 1, 2, 3, SINCE));
+            new KindRows("document", null, OutboxPriority.LOW, 1, 2, 3, SINCE),
+            new KindRows(null, null, OutboxPriority.NORMAL, 1, 2, 3, SINCE));
   }
 }
