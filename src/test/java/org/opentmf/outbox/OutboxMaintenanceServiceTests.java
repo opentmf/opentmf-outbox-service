@@ -17,6 +17,7 @@ import static org.mockito.Mockito.when;
 import com.querydsl.core.types.Predicate;
 import java.time.Duration;
 import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
@@ -171,6 +172,42 @@ class OutboxMaintenanceServiceTests {
         .isThrownBy(() -> service.cancel(3L))
         .withMessageContaining("already cancelled");
     assertThat(cancelled.getCancelledOn()).isEqualTo(firstCancel); // the audit stamp stands
+  }
+
+  @Test
+  void cancelParked_stampsTheRowParkedSinceThatInstant_whateverItsOffset() {
+    OutboxEvent parked = row(8L, 10, null);
+    OffsetDateTime since = parked.getParkedOn();
+    when(repository.lockById(8L)).thenReturn(Optional.of(parked));
+
+    service.cancelParked(8L, since.withOffsetSameInstant(ZoneOffset.ofHours(5)));
+
+    assertThat(parked.getCancelledOn()).isNotNull();
+    assertThat(parked.getParkedOn()).isEqualTo(since); // kept: the row was parked when it closed
+    verifyNoInteractions(events);
+  }
+
+  @Test
+  void cancelParked_refusesARowGivenBack_orParkedAgain_andSaysSinceWhenItIsParked() {
+    OffsetDateTime seen = OffsetDateTime.now().minusHours(1);
+    OutboxEvent givenBack = row(9L, 0, null);
+    when(repository.lockById(9L)).thenReturn(Optional.of(givenBack));
+    assertThatThrownBy(() -> service.cancelParked(9L, seen))
+        .isInstanceOfSatisfying(
+            OutboxRowNotParkedException.class, ex -> assertThat(ex.parkedOn()).isNull())
+        .hasMessage("Outbox row 9 is not parked any more - nothing cancelled");
+    assertThat(givenBack.getCancelledOn()).isNull();
+
+    OutboxEvent parkedAgain = row(10L, 10, null);
+    OffsetDateTime since = parkedAgain.getParkedOn();
+    when(repository.lockById(10L)).thenReturn(Optional.of(parkedAgain));
+    assertThatThrownBy(() -> service.cancelParked(10L, seen))
+        .isInstanceOfSatisfying(
+            OutboxRowNotParkedException.class, ex -> assertThat(ex.parkedOn()).isEqualTo(since))
+        .hasMessage(
+            "Outbox row 10 is parked since %s, not since the time given - nothing cancelled"
+                .formatted(since));
+    assertThat(parkedAgain.getCancelledOn()).isNull();
   }
 
   @Test

@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.14.0 - 2026-12-29
+## 1.14.0 - 2026-12-30
 
 **For a service that adopts this version from 1.13.0: take the version, nothing else.** No
 changeset, no column, no index, no property that must be set; the ops OAS fragment is unchanged.
